@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 
 use lux_math::k8v4::{dequantize_kv_row, quantize_kv_row, KvQuantFmt, QuantizedKvRow};
 use lux_verified_core::quant_pack::{bf16_bytes, eff_g, k8v4_bytes};
+use mongrelkv::escape_standard_cache_salt;
 
 use crate::GiantError;
 
@@ -268,6 +269,144 @@ impl<T> MessageBoundaryCache<T> {
         digest_to_hex(Self::hash_tokens_digest(token_ids))
     }
 
+    /// Escapes a standard caller cache salt so it can never spoof a `mongrelkv:` namespace.
+    pub fn escape_standard_salt(salt: &str) -> String {
+        escape_standard_cache_salt(salt)
+    }
+
+    /// Deterministic salted 128-bit BLAKE2b prefix digest isolating MongrelKV and tenant namespaces.
+    ///
+    /// Standard callers (`is_mongrel_isolated == false`) have any `mongrelkv:` prefix escaped via
+    /// canonical `escape_standard_cache_salt`.
+    pub fn hash_tokens_salted_digest(
+        cache_salt: &str,
+        is_mongrel_isolated: bool,
+        token_ids: &[u32],
+    ) -> [u8; 16] {
+        let effective_salt = if is_mongrel_isolated {
+            std::borrow::Cow::Borrowed(cache_salt)
+        } else {
+            std::borrow::Cow::Owned(escape_standard_cache_salt(cache_salt))
+        };
+        let mut h = Blake2b128::new();
+        h.update(b"lux:salted_prefix_v1:");
+        h.update(effective_salt.as_bytes());
+        h.update(b"\0");
+        let header = format!("{}:", token_ids.len());
+        h.update(header.as_bytes());
+        for &tid in token_ids {
+            h.update(&tid.to_le_bytes());
+        }
+        h.finalize()
+    }
+
+    /// Inserts or replaces a salted turn-boundary checkpoint (isolated by tenant / MongrelKV salt).
+    pub fn put_salted(
+        &mut self,
+        cache_salt: &str,
+        is_mongrel_isolated: bool,
+        prefix_tokens: &[u32],
+        payload: T,
+        approx_bytes: usize,
+    ) -> u128 {
+        let digest =
+            Self::hash_tokens_salted_digest(cache_salt, is_mongrel_isolated, prefix_tokens);
+        self.insert_with_digest(digest, prefix_tokens.len(), payload, approx_bytes)
+    }
+
+    /// Looks up the longest cached salted prefix matching `full_tokens` among `boundary_positions`.
+    pub fn lookup_longest_prefix_salted(
+        &mut self,
+        cache_salt: &str,
+        is_mongrel_isolated: bool,
+        full_tokens: &[u32],
+        boundary_positions: &[usize],
+    ) -> Option<&BoundaryCheckpoint<T>> {
+        let mut sorted: Vec<usize> = boundary_positions
+            .iter()
+            .copied()
+            .filter(|&p| p > 0 && p <= full_tokens.len())
+            .collect();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.dedup();
+
+        let mut matched_key = None;
+        for pos in sorted {
+            let key = u128::from_be_bytes(Self::hash_tokens_salted_digest(
+                cache_salt,
+                is_mongrel_isolated,
+                &full_tokens[..pos],
+            ));
+            if self.entries.contains_key(&key) {
+                matched_key = Some(key);
+                break;
+            }
+        }
+        self.finish_lookup(matched_key)
+    }
+
+    fn insert_with_digest(
+        &mut self,
+        digest: [u8; 16],
+        prefix_len: usize,
+        payload: T,
+        approx_bytes: usize,
+    ) -> u128 {
+        let key = u128::from_be_bytes(digest);
+        let sz = approx_bytes.max(1);
+
+        if let Some((old_tick, old_ckpt)) = self.entries.remove(&key) {
+            self.lru_order.remove(&old_tick);
+            self.used_bytes = self.used_bytes.saturating_sub(old_ckpt.approx_bytes);
+        }
+
+        while (!self.entries.is_empty())
+            && (self.entries.len() >= self.max_entries
+                || self.used_bytes.saturating_add(sz) > self.max_bytes)
+        {
+            if let Some((_, oldest_key)) = self.lru_order.pop_first() {
+                if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(evicted.approx_bytes);
+                    self.evictions += 1;
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let ckpt = BoundaryCheckpoint {
+            prefix_hash: key,
+            prefix_hash_hex: digest_to_hex(digest),
+            prefix_len,
+            payload,
+            approx_bytes: sz,
+        };
+        self.entries.insert(key, (tick, ckpt));
+        self.lru_order.insert(tick, key);
+        self.used_bytes = self.used_bytes.saturating_add(sz);
+        key
+    }
+
+    fn finish_lookup(&mut self, matched_key: Option<u128>) -> Option<&BoundaryCheckpoint<T>> {
+        if let Some(key) = matched_key {
+            self.tick = self.tick.wrapping_add(1);
+            let new_tick = self.tick;
+            if let Some((old_tick, _)) = self.entries.get_mut(&key) {
+                let prev = *old_tick;
+                *old_tick = new_tick;
+                self.lru_order.remove(&prev);
+                self.lru_order.insert(new_tick, key);
+            }
+            self.hits += 1;
+            self.entries.get(&key).map(|(_, ckpt)| ckpt)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
     /// Returns `true` iff a turn boundary with `(prefix_len, tail_len)` should be checkpointed.
     pub fn should_checkpoint(&self, prefix_len: usize, tail_len: usize) -> bool {
         prefix_len >= self.min_prefix_tokens && tail_len > 0 && tail_len <= self.max_tail_tokens
@@ -447,8 +586,9 @@ impl KvStreamPlan {
                 "group_size must yield a positive divisor of head_dim",
             ));
         }
-        let row_bytes = format_row_bytes(fmt, head_dim as u64, eg)
-            .ok_or(GiantError::InvalidParameter("row byte calculation overflow"))?;
+        let row_bytes = format_row_bytes(fmt, head_dim as u64, eg).ok_or(
+            GiantError::InvalidParameter("row byte calculation overflow"),
+        )?;
         let bytes_per_token_per_layer = row_bytes
             .checked_mul(num_kv_heads as u64)
             .ok_or(GiantError::InvalidParameter("token byte size overflow"))?;
@@ -465,8 +605,7 @@ impl KvStreamPlan {
             .checked_mul(num_kv_heads as u64)
             .and_then(|v| v.checked_mul(chunk_tokens as u64))
             .ok_or(GiantError::InvalidParameter("bf16 chunk size overflow"))?;
-        let compression_ratio =
-            bf16_equiv_chunk_bytes as f64 / chunk_bytes_per_layer.max(1) as f64;
+        let compression_ratio = bf16_equiv_chunk_bytes as f64 / chunk_bytes_per_layer.max(1) as f64;
 
         Ok(Self {
             num_layers,
@@ -684,7 +823,12 @@ impl QuantizedKvChunk {
         let mut rows = Vec::with_capacity(n_rows);
         for r in 0..n_rows {
             let off = r * head_dim;
-            let qrow = quantize_kv_row(fmt, group_size, &k[off..off + head_dim], &v[off..off + head_dim])?;
+            let qrow = quantize_kv_row(
+                fmt,
+                group_size,
+                &k[off..off + head_dim],
+                &v[off..off + head_dim],
+            )?;
             rows.push(qrow);
         }
         let eff_group_size = rows
@@ -1000,7 +1144,8 @@ mod tests {
             .map(|i| (((i * 41 + 7) % 199) as f32 - 99.0) * 0.025)
             .collect();
 
-        let mut stream = K8V4ChunkStream::new(KvQuantFmt::K8V4, 32, num_kv_heads, head_dim).unwrap();
+        let mut stream =
+            K8V4ChunkStream::new(KvQuantFmt::K8V4, 32, num_kv_heads, head_dim).unwrap();
         let idx0 = stream.push_chunk(seq_len, &k, &v).unwrap();
         assert_eq!(idx0, 0);
         assert_eq!(stream.num_chunks(), 1);
@@ -1033,5 +1178,40 @@ mod tests {
         assert!(stream.compression_ratio() > q_k8.compression_ratio());
         assert!(q_k8.dequantize().is_ok());
         assert!(q_k4.dequantize().is_ok());
+    }
+
+    #[test]
+    fn message_boundary_cache_salted_isolation_and_spoof_escape() {
+        assert_eq!(
+            MessageBoundaryCache::<u32>::escape_standard_salt("mongrelkv:spoof"),
+            "standard:mongrelkv:spoof"
+        );
+        assert_eq!(
+            MessageBoundaryCache::<u32>::escape_standard_salt("standard:normal"),
+            "standard:normal"
+        );
+
+        let tokens: Vec<u32> = (1..=32).collect();
+        let salt = "mongrelkv:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut cache = MessageBoundaryCache::<&'static str>::new(8, 1024 * 1024, 8, 16);
+        cache.put_salted(salt, true, &tokens[..16], "tenant-a-hydrated", 256);
+
+        // Standard caller attempting to spoof the exact mongrelkv: salt is escaped and misses.
+        assert!(cache
+            .lookup_longest_prefix_salted(salt, false, &tokens, &[16])
+            .is_none());
+        // Unsalted standard lookup also misses.
+        assert!(cache.lookup_longest_prefix(&tokens, &[16]).is_none());
+        // Different MongrelKV tenant salt misses.
+        let other = "mongrelkv:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(cache
+            .lookup_longest_prefix_salted(other, true, &tokens, &[16])
+            .is_none());
+        // Exact isolated MongrelKV salt hits.
+        let hit = cache
+            .lookup_longest_prefix_salted(salt, true, &tokens, &[16])
+            .expect("isolated salt must hit");
+        assert_eq!(hit.payload, "tenant-a-hydrated");
+        assert_eq!(hit.prefix_len, 16);
     }
 }

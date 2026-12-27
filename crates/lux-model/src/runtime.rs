@@ -9,6 +9,7 @@ use lux_verified_core::state_machine::{fixes_fixed, Fixes};
 use crate::forward::{
     forward_transformer, KvCacheMode, LogitsMode, ModelCache, TransformerWeights,
 };
+use crate::mongrelkv::{hydrate_cache, HydrationReport, MongrelError, VerifiedMongrelPage};
 use crate::mtp_drafter::NativeMtpDrafter;
 use crate::spec_decode::{
     argmax_first_f32, verify_greedy_draft_logits, PromptLookupDrafter, SpeculativeStats,
@@ -108,7 +109,11 @@ impl LuxRuntime {
         &self.config
     }
 
-    pub fn new_cache(&self, ring_slots: usize, track_semigroup_history: bool) -> Result<ModelCache, ModelError> {
+    pub fn new_cache(
+        &self,
+        ring_slots: usize,
+        track_semigroup_history: bool,
+    ) -> Result<ModelCache, ModelError> {
         ModelCache::new(
             &self.weights,
             &self.config.cache_mode,
@@ -118,14 +123,15 @@ impl LuxRuntime {
         )
     }
 
-    /// Runs chunked prefill over `prompt` with bounded `lm_head`:
+    /// Runs chunked prefill over `prompt` starting at `start_pos` with bounded `lm_head`:
     /// - Intermediate chunks execute with `LogitsMode::Skip` (0 logit bytes allocated).
     /// - Final chunk executes with `LogitsMode::LastOnly` (`logits_to_keep = 1`).
     ///
     /// Returns `(last_logits[vocab_size], last_hidden[hidden_size], num_chunks)`.
-    pub fn prefill(
+    pub fn prefill_from_offset(
         &self,
         prompt: &[u32],
+        start_pos: u64,
         cache: &mut ModelCache,
     ) -> Result<(Vec<f32>, Vec<f32>, usize), ModelError> {
         if prompt.is_empty() {
@@ -140,7 +146,7 @@ impl LuxRuntime {
         while start < prompt.len() {
             let end = (start + chunk_sz).min(prompt.len());
             let is_last = end >= prompt.len();
-            let pos: Vec<u64> = (start as u64..end as u64).collect();
+            let pos: Vec<u64> = (start as u64..end as u64).map(|p| start_pos + p).collect();
             let mode = if is_last {
                 LogitsMode::LastOnly
             } else {
@@ -166,9 +172,137 @@ impl LuxRuntime {
             start = end;
         }
 
-        let logits = last_logits.ok_or(ModelError::ShapeMismatch("missing final prefill logits"))?;
-        let hidden = last_hidden.ok_or(ModelError::ShapeMismatch("missing final prefill hidden"))?;
+        let logits =
+            last_logits.ok_or(ModelError::ShapeMismatch("missing final prefill logits"))?;
+        let hidden =
+            last_hidden.ok_or(ModelError::ShapeMismatch("missing final prefill hidden"))?;
         Ok((logits, hidden, chunks))
+    }
+
+    /// Runs chunked prefill over `prompt` starting at position 0.
+    pub fn prefill(
+        &self,
+        prompt: &[u32],
+        cache: &mut ModelCache,
+    ) -> Result<(Vec<f32>, Vec<f32>, usize), ModelError> {
+        self.prefill_from_offset(prompt, 0, cache)
+    }
+
+    /// Hydrates a verified MongrelKV page at `pos_offset == 0` into a fresh isolated cache and
+    /// runs deterministic greedy decoding over `query_prompt`.
+    pub fn generate_greedy_with_mongrel_kv(
+        &self,
+        query_prompt: &[u32],
+        max_new_tokens: usize,
+        page: &VerifiedMongrelPage,
+    ) -> Result<(GenerationResult, HydrationReport), ModelError> {
+        self.generate_greedy_with_prefilled_and_mongrel_kv(&[], query_prompt, max_new_tokens, page)
+    }
+
+    /// Optionally prefills `prefix_prompt` at `[0..pos_offset)`, hydrates a verified MongrelKV
+    /// page atomically at `[pos_offset..pos_offset + n_tokens)`, prefills `query_prompt`, and
+    /// runs deterministic single-token greedy decoding (no speculative drafting on hydrated slots).
+    pub fn generate_greedy_with_prefilled_and_mongrel_kv(
+        &self,
+        prefix_prompt: &[u32],
+        query_prompt: &[u32],
+        max_new_tokens: usize,
+        page: &VerifiedMongrelPage,
+    ) -> Result<(GenerationResult, HydrationReport), ModelError> {
+        if query_prompt.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "query_prompt must be non-empty".into(),
+            ));
+        }
+        if prefix_prompt.len() != page.pos_offset as usize {
+            return Err(MongrelError::Validation(format!(
+                "prefix_prompt length ({}) != page pos_offset ({})",
+                prefix_prompt.len(),
+                page.pos_offset
+            ))
+            .into());
+        }
+        let page_end = page.end_pos()?;
+        let total_needed = page_end
+            .checked_add(query_prompt.len())
+            .and_then(|v| v.checked_add(max_new_tokens))
+            .ok_or_else(|| MongrelError::Validation("context length overflow".into()))?;
+        if total_needed > self.weights.profile.max_position_embeddings {
+            return Err(MongrelError::Geometry(format!(
+                "total tokens ({total_needed}) exceed max_position_embeddings ({})",
+                self.weights.profile.max_position_embeddings
+            ))
+            .into());
+        }
+
+        let mut cache = self.new_cache(0, false)?;
+        let mut prefill_chunks = 0usize;
+        if !prefix_prompt.is_empty() {
+            let (_, _, pre_chunks) = self.prefill_from_offset(prefix_prompt, 0, &mut cache)?;
+            prefill_chunks += pre_chunks;
+        }
+        let report = hydrate_cache(&self.weights, &mut cache, page)?;
+        let (last_logits, _last_hidden, q_chunks) =
+            self.prefill_from_offset(query_prompt, page_end as u64, &mut cache)?;
+        prefill_chunks += q_chunks;
+        let mut forward_passes = prefill_chunks;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        if max_new_tokens == 0 {
+            return Ok((
+                GenerationResult {
+                    prompt_len: query_prompt.len(),
+                    generated_tokens: generated,
+                    full_sequence: query_prompt.to_vec(),
+                    forward_passes,
+                    prefill_chunks,
+                    spec_stats: None,
+                },
+                report,
+            ));
+        }
+
+        let mut cur_pos = (page_end + query_prompt.len()) as u64;
+        let mut next_tok = argmax_first_f32(&last_logits);
+        while generated.len() < max_new_tokens {
+            generated.push(next_tok);
+            if self.config.eos_token_id == Some(next_tok) || generated.len() >= max_new_tokens {
+                break;
+            }
+            let out = forward_transformer(
+                &self.weights,
+                &mut cache,
+                &[next_tok],
+                &[cur_pos],
+                LogitsMode::LastOnly,
+                false,
+                false,
+                false,
+            )?;
+            forward_passes += 1;
+            cur_pos += 1;
+            let row = out
+                .logits
+                .as_deref()
+                .ok_or(ModelError::ShapeMismatch("missing decode logits"))?;
+            next_tok = argmax_first_f32(row);
+        }
+
+        let mut full_sequence = Vec::with_capacity(query_prompt.len() + generated.len());
+        full_sequence.extend_from_slice(query_prompt);
+        full_sequence.extend_from_slice(&generated);
+
+        Ok((
+            GenerationResult {
+                prompt_len: query_prompt.len(),
+                generated_tokens: generated,
+                full_sequence,
+                forward_passes,
+                prefill_chunks,
+                spec_stats: None,
+            },
+            report,
+        ))
     }
 
     /// Runs chunked prefill followed by deterministic single-token greedy decoding.

@@ -1,0 +1,1386 @@
+//! Comprehensive CPU parity, security, RoPE rebasing, atomic rollback, and official
+//! `conformance/vectors.json` tests for Lux MongrelKV integration.
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lux_kv::photon_semigroup::PhotonSemigroupConfig;
+use lux_kv::ragged::{BackingFormat, RaggedConfig};
+use lux_model::forward::{FullAttnLayerCache, LayerAttnWeights, TransformerWeights};
+use lux_model::mongrelkv::codec::security::{
+    compute_combined_page_checksum, crc32_ieee, escape_standard_cache_salt, parse_manifest_json,
+    sha256_bytes, sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security,
+    BaseFingerprint, MemoryPageManifest, PageSecurityPolicy, BASE_FINGERPRINT_FILENAME,
+    BASE_FINGERPRINT_SCHEMA_V2,
+};
+use lux_model::mongrelkv::codec::{
+    decode_mkkv, dequantize_mkkv_layer_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_options,
+    encode_mkkv_v2_with_options, quantize_f32_to_f16_bytes, quantize_f32_to_q8_0_bytes,
+    quantize_mkkv_tensor, CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer,
+    CascadeStatePage, HybridEnvelope, HybridFamily, HybridRecurrentQuant, KvQuantKind, MkkvLayer,
+    MkkvPage, MongrelKvScope, PageFormat, PartialRopeDeltaTable, Qwen4GdnState, Qwen4Header,
+    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, RopeStyle,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, CHSP_KV_TYPE_F16, MHSP_KV_TYPE_F16, MHSP_KV_TYPE_Q8_0,
+    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+};
+use lux_model::mongrelkv::{
+    check_page_compatibility, escape_cache_salt, hydrate_cache, load_page, read_hmac_key_file,
+    verify_bytes, MongrelConfig, MongrelError, MongrelRequest,
+};
+use lux_model::profile::ArchKind;
+use lux_model::runtime::{LuxRuntime, RuntimeConfig};
+use lux_model::ModelError;
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("lux_mk_{label}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create scratch dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn photon_cfg() -> RuntimeConfig {
+    let mut cfg = RuntimeConfig::photon_semigroup(PhotonSemigroupConfig {
+        block_size: 32,
+        parent_group: 2,
+        sink_tokens: 4,
+        recent_window: 64,
+        ..PhotonSemigroupConfig::default()
+    });
+    cfg.prefill_chunk_size = 16;
+    cfg
+}
+
+fn ragged_cfg(backing: BackingFormat, head_dim: usize) -> RuntimeConfig {
+    let mut cfg = RuntimeConfig::ragged(RaggedConfig {
+        block_size: 32,
+        sink_tokens: 4,
+        recent_window_tokens: 64,
+        backing_format: backing,
+        backing_quant_group_size: head_dim,
+        compact_group: 2,
+        ..RaggedConfig::default()
+    });
+    cfg.prefill_chunk_size = 16;
+    cfg
+}
+
+/// Converts Lux per-head history `[H_kv][T * D]` into canonical wire token-major `[T, H_kv, D]`.
+fn lux_history_to_lhd(hist: &[Vec<f32>], seq_len: usize, head_dim: usize) -> Vec<f32> {
+    let h_kv = hist.len();
+    let mut out = vec![0.0f32; seq_len * h_kv * head_dim];
+    for t in 0..seq_len {
+        for (h, head_buf) in hist.iter().enumerate() {
+            let src = t * head_dim;
+            let dst = (t * h_kv + h) * head_dim;
+            out[dst..dst + head_dim].copy_from_slice(&head_buf[src..src + head_dim]);
+        }
+    }
+    out
+}
+
+/// Transposes Lux DeltaNet state `[NV, DK, DV]` to MHSP canonical `[NV, DV, DK]`.
+fn lux_gdn_to_wire(state: &[f32], nv: usize, dk: usize, dv: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; nv * dv * dk];
+    for h in 0..nv {
+        let base = h * dk * dv;
+        for iv in 0..dv {
+            for ik in 0..dk {
+                out[base + iv * dk + ik] = state[base + ik * dv + iv];
+            }
+        }
+    }
+    out
+}
+
+/// Extracts active conv taps `[k_sz - 1, conv_dim]` from Lux `[conv_dim, k_sz]`.
+fn lux_conv_to_wire(conv: &[f32], conv_dim: usize, k_sz: usize) -> Vec<f32> {
+    let hist = k_sz - 1;
+    let mut out = vec![0.0f32; hist * conv_dim];
+    for tap in 0..hist {
+        for c in 0..conv_dim {
+            out[tap * conv_dim + c] = conv[c * k_sz + (1 + tap)];
+        }
+    }
+    out
+}
+
+fn capture_mkkv_page(
+    weights: &TransformerWeights,
+    doc: &[u32],
+    quant: KvQuantKind,
+    mixed_v2: bool,
+) -> Vec<u8> {
+    let rt = LuxRuntime::new(weights.clone(), photon_cfg());
+    let mut cache = rt.new_cache(0, true).unwrap();
+    rt.prefill(doc, &mut cache).unwrap();
+
+    let n_kv = weights.profile.num_key_value_heads as u16;
+    let hd = weights.profile.head_dim as u16;
+    let mut layers = Vec::new();
+    for (&lid, lc) in &cache.full_attn {
+        let FullAttnLayerCache::PhotonSemigroup(ps) = lc else {
+            unreachable!();
+        };
+        let hist = ps.history_kv().unwrap();
+        assert_eq!(hist.positions.len(), doc.len());
+        let k_lhd = lux_history_to_lhd(hist.k, doc.len(), weights.profile.head_dim);
+        let v_lhd = lux_history_to_lhd(hist.v, doc.len(), weights.profile.head_dim);
+        let lq = if mixed_v2 {
+            if lid == weights.layers.len() - 1 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            }
+        } else {
+            quant
+        };
+        let (kd, ks) = quantize_mkkv_tensor(&k_lhd, lq).unwrap();
+        let (vd, vs) = quantize_mkkv_tensor(&v_lhd, lq).unwrap();
+        layers.push(MkkvLayer {
+            layer_id: lid as u16,
+            head_dim: hd,
+            is_global: MongrelKvScope::is_global_layer(lid as u16),
+            quant: mixed_v2.then_some(lq),
+            k_data: kd,
+            v_data: vd,
+            k_scales_f16: ks,
+            v_scales_f16: vs,
+        });
+    }
+    let page = MkkvPage {
+        scope: MongrelKvScope::Full0To23,
+        quant: if mixed_v2 {
+            KvQuantKind::Int4Group32
+        } else {
+            quant
+        },
+        group_size: if mixed_v2 { 0 } else { quant.group_size() },
+        n_tokens: doc.len() as u32,
+        n_kv_heads: n_kv,
+        is_mixed_v2: mixed_v2,
+        layers,
+    };
+    if mixed_v2 {
+        encode_mkkv_v2_with_options(&page, false).unwrap()
+    } else {
+        encode_mkkv_v1_with_options(&page, false).unwrap()
+    }
+}
+
+fn capture_mhsp_page(
+    weights: &TransformerWeights,
+    doc: &[u32],
+    kv_q8: bool,
+    rec_quant: HybridRecurrentQuant,
+    reverse_layer_order: bool,
+) -> (Vec<u8>, bool) {
+    let rt = LuxRuntime::new(weights.clone(), photon_cfg());
+    let mut cache = rt.new_cache(0, true).unwrap();
+    rt.prefill(doc, &mut cache).unwrap();
+
+    let mut found_asymmetric_gdn = false;
+    let first_dn = weights
+        .layers
+        .iter()
+        .find_map(|l| match &l.attn {
+            LayerAttnWeights::DeltaNet(dn) => Some(dn.as_ref()),
+            LayerAttnWeights::Full(_) => None,
+        })
+        .expect("qwen35 hybrid has deltanet");
+
+    let mut layer_entries = Vec::new();
+    for (lid, blk) in weights.layers.iter().enumerate() {
+        match &blk.attn {
+            LayerAttnWeights::DeltaNet(dn) => {
+                let st = &cache.deltanet[&lid];
+                let wire_state = lux_gdn_to_wire(
+                    &st.recurrent_state,
+                    dn.num_v_heads,
+                    dn.k_head_dim,
+                    dn.v_head_dim,
+                );
+                // Confirm the captured matrix is genuinely non-symmetric so transpose matters!
+                if wire_state
+                    .iter()
+                    .zip(st.recurrent_state.iter())
+                    .any(|(a, b)| (a - b).abs() > 1e-6)
+                {
+                    found_asymmetric_gdn = true;
+                }
+                let wire_conv = lux_conv_to_wire(&st.conv_state, st.conv_dim, st.conv_kernel_size);
+                layer_entries.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid as u16,
+                        layer_type: MHSP_LAYER_TYPE_GDN,
+                        presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                        pool_stride: 1,
+                        n_pool: doc.len() as u32,
+                        reserved: 0,
+                    },
+                    gdn: Some(Qwen4GdnState {
+                        conv_state: Some(wire_conv),
+                        state: Some(wire_state),
+                    }),
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                });
+            }
+            LayerAttnWeights::Full(_) => {
+                let FullAttnLayerCache::PhotonSemigroup(ps) = &cache.full_attn[&lid] else {
+                    unreachable!();
+                };
+                let hist = ps.history_kv().unwrap();
+                let k_lhd = lux_history_to_lhd(hist.k, doc.len(), weights.profile.head_dim);
+                let v_lhd = lux_history_to_lhd(hist.v, doc.len(), weights.profile.head_dim);
+                let (k_bytes, v_bytes) = if kv_q8 {
+                    (
+                        quantize_f32_to_q8_0_bytes(&k_lhd, "k").unwrap(),
+                        quantize_f32_to_q8_0_bytes(&v_lhd, "v").unwrap(),
+                    )
+                } else {
+                    (
+                        quantize_f32_to_f16_bytes(&k_lhd, "k").unwrap(),
+                        quantize_f32_to_f16_bytes(&v_lhd, "v").unwrap(),
+                    )
+                };
+                layer_entries.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid as u16,
+                        layer_type: MHSP_LAYER_TYPE_QSA,
+                        presence: MHSP_PRESENCE_KV,
+                        pool_stride: 1,
+                        n_pool: doc.len() as u32,
+                        reserved: 0,
+                    },
+                    gdn: None,
+                    k_bytes: Some(k_bytes),
+                    v_bytes: Some(v_bytes),
+                    indexer: None,
+                });
+            }
+        }
+    }
+
+    if reverse_layer_order {
+        layer_entries.reverse();
+    }
+
+    let n_gdn = weights
+        .layers
+        .iter()
+        .filter(|l| matches!(l.attn, LayerAttnWeights::DeltaNet(_)))
+        .count() as u32;
+    let n_qsa = weights.layers.len() as u32 - n_gdn;
+    let tok_hist: Vec<i32> = doc.iter().map(|&t| t as i32).collect();
+    let tok_bytes: Vec<u8> = tok_hist.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let prefix_sha = sha256_bytes(&tok_bytes);
+    let page = Qwen4StatePage {
+        envelope: HybridEnvelope::new_with_quant(
+            HybridFamily::Qwen4,
+            doc.len() as u32,
+            weights.profile.max_position_embeddings as u32,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            prefix_sha,
+            rec_quant,
+        ),
+        header: Qwen4Header {
+            hidden: weights.profile.hidden_size as u32,
+            n_layers: weights.layers.len() as u32,
+            n_qsa,
+            n_gdn,
+            n_kv_heads: weights.profile.num_key_value_heads as u32,
+            head_dim: weights.profile.head_dim as u32,
+            idx_hd: 0,
+            idx_kpool: 0,
+            ple_index: 0,
+            hc: 1,
+            gdn_nk: first_dn.num_k_heads as u32,
+            gdn_nv: first_dn.num_v_heads as u32,
+            gdn_dk: first_dn.k_head_dim as u32,
+            gdn_dv: first_dn.v_head_dim as u32,
+            gdn_dconv: first_dn.conv_kernel_size as u32,
+            ple_conv_k: 1,
+            ple_ngram: 1,
+            vocab: weights.profile.vocab_size as u32,
+            kv_type: Qwen4KvType::from_u8(if kv_q8 {
+                MHSP_KV_TYPE_Q8_0
+            } else {
+                MHSP_KV_TYPE_F16
+            })
+            .unwrap(),
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        },
+        tok_hist,
+        ple_conv: Vec::new(),
+        layers: layer_entries,
+        last_h_nextn: vec![0.0f32; weights.profile.hidden_size],
+    };
+    (
+        page.encode_with_quant(rec_quant).unwrap(),
+        found_asymmetric_gdn,
+    )
+}
+
+#[test]
+fn qwen25_dense_mkkv_parity_photon_and_ragged() {
+    let weights = TransformerWeights::synthetic_qwen25_dense(256, 24, 64, 128, 2, 2, 32, 1337);
+    let doc: Vec<u32> = vec![11, 22, 33, 44, 55, 66, 77, 88];
+    let query: Vec<u32> = vec![99, 101, 102, 103];
+    let mut full = doc.clone();
+    full.extend_from_slice(&query);
+
+    let cfg = MongrelConfig::default();
+    let policy = PageSecurityPolicy::default();
+
+    for (label, rt_cfg) in [
+        ("photon", photon_cfg()),
+        ("ragged_f32", ragged_cfg(BackingFormat::F32, 32)),
+        ("ragged_k8v4", ragged_cfg(BackingFormat::K8V4, 32)),
+    ] {
+        let rt = LuxRuntime::new(weights.clone(), rt_cfg);
+        let ref_gen = rt.generate_greedy(&full, 6).unwrap();
+
+        // BF16 v1: exact logit and greedy parity against uninterrupted reference.
+        let bf16_blob = capture_mkkv_page(&weights, &doc, KvQuantKind::Bf16, false);
+        let verified_bf16 = verify_bytes(
+            &bf16_blob,
+            None,
+            None,
+            &MongrelRequest::default(),
+            &cfg,
+            &policy,
+        )
+        .unwrap();
+        let (hy_gen, report) = rt
+            .generate_greedy_with_mongrel_kv(&query, 6, &verified_bf16)
+            .unwrap();
+        assert_eq!(report.format, PageFormat::Mkkv, "{label}");
+        assert_eq!(report.attn_layers, (0..24).collect::<Vec<_>>(), "{label}");
+        assert!(report.deltanet_layers.is_empty(), "{label}");
+        assert_eq!(
+            hy_gen.generated_tokens, ref_gen.generated_tokens,
+            "{label} BF16 greedy mismatch"
+        );
+
+        // Int8Group32 v1, Int4Group32 v1, and mixed v2 all hydrate and generate cleanly.
+        for (q_label, blob) in [
+            (
+                "int8_v1",
+                capture_mkkv_page(&weights, &doc, KvQuantKind::Int8Group32, false),
+            ),
+            (
+                "int4_v1",
+                capture_mkkv_page(&weights, &doc, KvQuantKind::Int4Group32, false),
+            ),
+            (
+                "mixed_v2",
+                capture_mkkv_page(&weights, &doc, KvQuantKind::Int4Group32, true),
+            ),
+        ] {
+            let v =
+                verify_bytes(&blob, None, None, &MongrelRequest::default(), &cfg, &policy).unwrap();
+            let (out, rep) = rt.generate_greedy_with_mongrel_kv(&query, 6, &v).unwrap();
+            assert_eq!(rep.n_tokens, doc.len() as u32, "{label}/{q_label}");
+            assert_eq!(out.generated_tokens.len(), 6, "{label}/{q_label}");
+            if q_label == "int8_v1" {
+                assert_eq!(
+                    out.generated_tokens, ref_gen.generated_tokens,
+                    "{label}/{q_label} greedy parity mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen25_dense_mkkv_pos_offset_rope_rebase_both_caches() {
+    let weights = TransformerWeights::synthetic_qwen25_dense(256, 24, 64, 128, 2, 2, 32, 1337);
+    let sys: Vec<u32> = vec![5, 6, 7, 8];
+    let doc: Vec<u32> = vec![11, 22, 33, 44];
+    let query: Vec<u32> = vec![99, 101, 102, 103];
+
+    // Capture doc at captured_origin=0, then hydrate at pos_offset=4 (delta_pos=+4) after sys!
+    let bf16_blob = capture_mkkv_page(&weights, &doc, KvQuantKind::Bf16, false);
+    let req = MongrelRequest {
+        pos_offset: sys.len() as u32,
+        captured_origin: Some(0),
+        ..MongrelRequest::default()
+    };
+    let verified = verify_bytes(
+        &bf16_blob,
+        None,
+        None,
+        &req,
+        &MongrelConfig::default(),
+        &PageSecurityPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(verified.pos_offset, 4);
+    assert_eq!(verified.captured_origin, 0);
+
+    let rt_ps = LuxRuntime::new(weights.clone(), photon_cfg());
+    let rt_rag = LuxRuntime::new(weights.clone(), ragged_cfg(BackingFormat::F32, 32));
+
+    let (gen_ps, rep_ps) = rt_ps
+        .generate_greedy_with_prefilled_and_mongrel_kv(&sys, &query, 6, &verified)
+        .unwrap();
+    let (gen_rag, rep_rag) = rt_rag
+        .generate_greedy_with_prefilled_and_mongrel_kv(&sys, &query, 6, &verified)
+        .unwrap();
+    assert_eq!(rep_ps.pos_offset, 4);
+    assert_eq!(rep_rag.pos_offset, 4);
+    // PhotonSemigroup (post-RoPE direct) and Ragged (inverse-RoPE -> pre-RoPE -> re-RoPE)
+    // MUST produce identical logits & greedy tokens after RoPE rebasing!
+    assert_eq!(gen_ps.generated_tokens, gen_rag.generated_tokens);
+
+    // Check exact logit agreement at final query position between PhotonSemigroup & Ragged.
+    let mut c_ps = rt_ps.new_cache(0, true).unwrap();
+    let mut c_rag = rt_rag.new_cache(0, false).unwrap();
+    rt_ps.prefill_from_offset(&sys, 0, &mut c_ps).unwrap();
+    rt_rag.prefill_from_offset(&sys, 0, &mut c_rag).unwrap();
+    hydrate_cache(&weights, &mut c_ps, &verified).unwrap();
+    hydrate_cache(&weights, &mut c_rag, &verified).unwrap();
+    let (l_ps, _, _) = rt_ps.prefill_from_offset(&query, 8, &mut c_ps).unwrap();
+    let (l_rag, _, _) = rt_rag.prefill_from_offset(&query, 8, &mut c_rag).unwrap();
+    let max_diff = l_ps
+        .iter()
+        .zip(&l_rag)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 2e-3,
+        "PhotonSemigroup vs Ragged rebased logit mismatch: {max_diff}"
+    );
+
+    // Wrong prefix_prompt length vs pos_offset fails closed.
+    assert!(rt_ps
+        .generate_greedy_with_prefilled_and_mongrel_kv(&[5, 6], &query, 2, &verified)
+        .is_err());
+
+    // YaRN-scaled models forbid scalar RoPE rebasing.
+    let mut yarn_weights = weights.clone();
+    yarn_weights.profile.yarn_factor = Some(4.0);
+    assert!(matches!(
+        check_page_compatibility(&yarn_weights, &verified),
+        Err(MongrelError::Validation(_))
+    ));
+
+    // Exact FP64 dot-product invariance across all 3 canonical RopeStyles.
+    let (hd, rdim, base) = (64usize, 32usize, 1_000_000.0f64);
+    let q0: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let k0: Vec<f32> = (0..hd).map(|i| ((i as f32) * 0.29).cos()).collect();
+    for style in [
+        RopeStyle::Gemma4Proportional,
+        RopeStyle::NeoX,
+        RopeStyle::Norm,
+    ] {
+        let mut kd = k0.clone();
+        PartialRopeDeltaTable::new_with_options(22, hd, rdim, base, style, 1.0, None)
+            .unwrap()
+            .apply_in_place(&mut kd)
+            .unwrap();
+        let mut kr = k0.clone();
+        for d in [5i128, 17] {
+            PartialRopeDeltaTable::new_with_options(d, hd, rdim, base, style, 1.0, None)
+                .unwrap()
+                .apply_in_place(&mut kr)
+                .unwrap();
+        }
+        let mut qs = q0.clone();
+        PartialRopeDeltaTable::new_with_options(40, hd, rdim, base, style, 1.0, None)
+            .unwrap()
+            .apply_in_place(&mut qs)
+            .unwrap();
+        let dot_d: f32 = qs.iter().zip(&kd).map(|(a, b)| a * b).sum();
+        let dot_r: f32 = qs.iter().zip(&kr).map(|(a, b)| a * b).sum();
+        assert!((dot_d - dot_r).abs() < 1e-4, "RoPE style {style:?}");
+    }
+}
+
+#[test]
+fn qwen35_hybrid_mhsp_parity_photon_and_ragged() {
+    // head_dim = 32 exercises both MHSP F16 and Q8_0 (which requires head_dim % 32 == 0).
+    let weights = TransformerWeights::synthetic_qwen35_hybrid(256, 4, 64, 128, 2, 2, 32, 32, 1337);
+    let doc: Vec<u32> = vec![12, 23, 34, 45, 56, 67, 78, 89];
+    let query: Vec<u32> = vec![110, 120, 130, 140];
+    let mut full = doc.clone();
+    full.extend_from_slice(&query);
+
+    let (v1_blob, asym1) =
+        capture_mhsp_page(&weights, &doc, false, HybridRecurrentQuant::Fp32, false);
+    assert!(
+        asym1,
+        "captured DeltaNet recurrent state must be asymmetric to validate [NV,DV,DK]->[NV,DK,DV] transpose"
+    );
+    let (v2_q8_blob, _) = capture_mhsp_page(
+        &weights,
+        &doc,
+        true,
+        HybridRecurrentQuant::Int8Group32,
+        false,
+    );
+    let (v2_bf16_rev_blob, _) =
+        capture_mhsp_page(&weights, &doc, false, HybridRecurrentQuant::Bf16, true);
+
+    let cfg = MongrelConfig::default();
+    let policy = PageSecurityPolicy::default();
+
+    for (cache_label, rt_cfg) in [
+        ("photon", photon_cfg()),
+        ("ragged_f32", ragged_cfg(BackingFormat::F32, 32)),
+    ] {
+        let rt = LuxRuntime::new(weights.clone(), rt_cfg);
+        let ref_gen = rt.generate_greedy(&full, 6).unwrap();
+
+        // Reference logits at end of full prompt.
+        let mut ref_cache = rt.new_cache(0, false).unwrap();
+        let (ref_logits, _, _) = rt.prefill(&full, &mut ref_cache).unwrap();
+
+        for (page_label, blob, tol) in [
+            ("v1_fp32_f16", &v1_blob, 5e-3f32),
+            ("v2_int8_q8", &v2_q8_blob, 2e-2f32),
+            ("v2_bf16_f16_reversed_table", &v2_bf16_rev_blob, 2e-2f32),
+        ] {
+            let verified =
+                verify_bytes(blob, None, None, &MongrelRequest::default(), &cfg, &policy).unwrap();
+            assert_eq!(verified.format, PageFormat::Mhsp);
+            let (hy_gen, rep) = rt
+                .generate_greedy_with_mongrel_kv(&query, 6, &verified)
+                .unwrap();
+            assert_eq!(rep.attn_layers, vec![3], "{cache_label}/{page_label}");
+            assert_eq!(
+                rep.deltanet_layers,
+                vec![0, 1, 2],
+                "{cache_label}/{page_label}"
+            );
+            assert_eq!(
+                hy_gen.generated_tokens, ref_gen.generated_tokens,
+                "{cache_label}/{page_label} greedy parity mismatch"
+            );
+
+            // Verify logit parity directly.
+            let mut hy_cache = rt.new_cache(0, false).unwrap();
+            hydrate_cache(&weights, &mut hy_cache, &verified).unwrap();
+            let (hy_logits, _, _) = rt
+                .prefill_from_offset(&query, doc.len() as u64, &mut hy_cache)
+                .unwrap();
+            let max_diff = ref_logits
+                .iter()
+                .zip(&hy_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "{cache_label}/{page_label} max_logit_diff={max_diff} >= {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chsp_cross_family_fail_closed_and_atomic_rollback() {
+    let dense = TransformerWeights::synthetic_qwen25_dense(256, 24, 64, 128, 2, 2, 32, 1337);
+    let hybrid = TransformerWeights::synthetic_qwen35_hybrid(256, 4, 32, 64, 4, 2, 8, 8, 1337);
+    let doc: Vec<u32> = vec![10, 20, 30, 40];
+    let cfg = MongrelConfig::default();
+    let policy = PageSecurityPolicy::default();
+
+    // 1. Valid CHSP page decodes and verifies cryptographically, then fails closed on Lux!
+    let chsp = CascadeStatePage {
+        envelope: HybridEnvelope::new(
+            HybridFamily::Cascade,
+            2,
+            128,
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            [4; 32],
+        ),
+        header: CascadeHeader {
+            hidden: 32,
+            n_mamba: 1,
+            n_attn: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            rope_dim: 0,
+            ssm_conv_kernel: 4,
+            ssm_inner_size: 8,
+            ssm_n_groups: 1,
+            ssm_state_size: 4,
+            ssm_n_heads: 2,
+            ssm_head_dim: 4,
+            kv_type: CascadeKvType::from_u8(CHSP_KV_TYPE_F16).unwrap(),
+            last_hidden_valid: 1,
+            position_contract: b"nope".to_vec(),
+            layer_pattern: b"M*".to_vec(),
+        },
+        mamba_layers: vec![CascadeMambaLayer {
+            conv_state: vec![0.1f32; 3 * 16],
+            ssm_state: vec![0.2f32; 2 * 4 * 4],
+        }],
+        attn_layers: vec![CascadeAttnLayer {
+            k_bytes: quantize_f32_to_f16_bytes(&[0.1f32; 2 * 2 * 8], "k").unwrap(),
+            v_bytes: quantize_f32_to_f16_bytes(&[0.2f32; 2 * 2 * 8], "v").unwrap(),
+        }],
+        last_hidden: vec![0.0f32; 32],
+    };
+    let chsp_blob = chsp.encode().unwrap();
+    let v_chsp = verify_bytes(
+        &chsp_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(v_chsp.format, PageFormat::Chsp);
+    assert!(matches!(
+        check_page_compatibility(&dense, &v_chsp),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+    assert!(matches!(
+        check_page_compatibility(&hybrid, &v_chsp),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+
+    // 2. Cross-family MKKV <-> MHSP fail closed.
+    let mkkv_blob = capture_mkkv_page(&dense, &doc, KvQuantKind::Bf16, false);
+    let v_mkkv = verify_bytes(
+        &mkkv_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        check_page_compatibility(&hybrid, &v_mkkv),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+
+    let (mhsp_blob, _) = capture_mhsp_page(&hybrid, &doc, false, HybridRecurrentQuant::Fp32, false);
+    let v_mhsp = verify_bytes(
+        &mhsp_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        check_page_compatibility(&dense, &v_mhsp),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+
+    // 3. MHSP rejects non-zero pos_offset / captured_origin, has_mtp, ple_conv, indexer, OOB tok.
+    assert!(verify_bytes(
+        &mhsp_blob,
+        None,
+        None,
+        &MongrelRequest {
+            pos_offset: 1,
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &policy
+    )
+    .is_err());
+    assert!(verify_bytes(
+        &mhsp_blob,
+        None,
+        None,
+        &MongrelRequest {
+            captured_origin: Some(1),
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &policy
+    )
+    .is_err());
+
+    let mut bad_mhsp = Qwen4StatePage::decode(&mhsp_blob).unwrap();
+    bad_mhsp.header.has_mtp = 1;
+    let mtp_kv_elems = (bad_mhsp.envelope.n_pos as usize)
+        * (bad_mhsp.header.n_kv_heads as usize)
+        * (bad_mhsp.header.head_dim as usize);
+    bad_mhsp.layers.push(Qwen4LayerState {
+        row: Qwen4LayerRow {
+            layer_id: bad_mhsp.header.n_layers as u16,
+            layer_type: MHSP_LAYER_TYPE_MTP,
+            presence: MHSP_PRESENCE_KV,
+            pool_stride: 1,
+            n_pool: bad_mhsp.envelope.n_pos,
+            reserved: 0,
+        },
+        gdn: None,
+        k_bytes: Some(quantize_f32_to_f16_bytes(&vec![0.0f32; mtp_kv_elems], "k").unwrap()),
+        v_bytes: Some(quantize_f32_to_f16_bytes(&vec![0.0f32; mtp_kv_elems], "v").unwrap()),
+        indexer: None,
+    });
+    let v_mtp = verify_bytes(
+        &bad_mhsp.encode().unwrap(),
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        check_page_compatibility(&hybrid, &v_mtp),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+
+    let mut think_mhsp = Qwen4StatePage::decode(&mhsp_blob).unwrap();
+    think_mhsp.header.enable_thinking = 1;
+    assert!(think_mhsp.encode().is_err());
+
+    let mut idx_mhsp = Qwen4StatePage::decode(&mhsp_blob).unwrap();
+    idx_mhsp.header.idx_hd = 4;
+    idx_mhsp.header.idx_kpool = 2;
+    for l in &mut idx_mhsp.layers {
+        if l.row.layer_type == MHSP_LAYER_TYPE_QSA {
+            l.row.presence |= MHSP_PRESENCE_INDEXER;
+            l.row.pool_stride = 2;
+            l.row.n_pool = 2;
+            l.indexer = Some(Qwen4IndexerState {
+                ring: vec![0.1f32; 64 * 4],
+                pooled_keys: vec![0.1f32; 2 * 4],
+            });
+        }
+    }
+    let v_idx = verify_bytes(
+        &idx_mhsp.encode().unwrap(),
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        check_page_compatibility(&hybrid, &v_idx),
+        Err(MongrelError::UnsupportedArchitecture(_))
+    ));
+
+    // Out-of-range tok_hist fails closed during wire validation, and mismatched vocab fails
+    // closed in check_page_compatibility.
+    let mut oob_tok = Qwen4StatePage::decode(&mhsp_blob).unwrap();
+    oob_tok.tok_hist[0] = 9999;
+    let oob_bytes: Vec<u8> = oob_tok
+        .tok_hist
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .collect();
+    oob_tok.envelope.prefix_token_sha256 = sha256_bytes(&oob_bytes);
+    assert!(oob_tok.encode().is_err());
+    oob_tok.header.vocab = 10000;
+    let v_oob = verify_bytes(
+        &oob_tok.encode().unwrap(),
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        check_page_compatibility(&hybrid, &v_oob),
+        Err(MongrelError::Geometry(_))
+    ));
+
+    // 4. Unsupported architectures (Qwen38FlashNext, Inkling2LoopMoE, DeepSeekMLA) fail closed.
+    for arch in [
+        ArchKind::Qwen38FlashNext,
+        ArchKind::Inkling2LoopMoE,
+        ArchKind::DeepSeekMLA,
+    ] {
+        let mut fake = dense.clone();
+        fake.profile.arch = arch;
+        assert!(matches!(
+            check_page_compatibility(&fake, &v_mkkv),
+            Err(MongrelError::UnsupportedArchitecture(_))
+        ));
+    }
+
+    // 5. Atomic failure leaves ModelCache bit-for-bit untouched + double-hydration & rollback guard.
+    let rt = LuxRuntime::new(hybrid.clone(), photon_cfg());
+    let mut cache = rt.new_cache(0, true).unwrap();
+    assert!(hydrate_cache(&hybrid, &mut cache, &v_chsp).is_err());
+    assert_eq!(cache.seq_len, 0);
+    assert!(!cache.is_mongrel_hydrated());
+    assert!(cache.deltanet[&0].recurrent_state.iter().all(|&x| x == 0.0));
+    assert!(cache.deltanet[&0].conv_state.iter().all(|&x| x == 0.0));
+
+    // Successful hydration sets prefix guard; double hydration & rollback into prefix fail closed.
+    hydrate_cache(&hybrid, &mut cache, &v_mhsp).unwrap();
+    assert!(cache.is_mongrel_hydrated());
+    assert_eq!(cache.mongrel_prefix_len, doc.len());
+    assert!(matches!(
+        hydrate_cache(&hybrid, &mut cache, &v_mhsp),
+        Err(ModelError::MongrelKv(MongrelError::Validation(_)))
+    ));
+    assert!(matches!(
+        cache.rollback_tokens(1, None),
+        Err(ModelError::MongrelKv(MongrelError::Validation(_)))
+    ));
+}
+
+#[test]
+fn security_hardening_and_official_conformance_vectors() {
+    let dir = ScratchDir::new("sec");
+    let elems = usize::from(BOLT_KV_HEADS) * usize::from(BOLT_GLOBAL_HEAD_DIM);
+    let (kd, ks) = quantize_mkkv_tensor(&vec![0.25f32; elems], KvQuantKind::Int8Group32).unwrap();
+    let (vd, vs) = quantize_mkkv_tensor(&vec![-0.25f32; elems], KvQuantKind::Int8Group32).unwrap();
+    let page = MkkvPage {
+        scope: MongrelKvScope::Donor23Only,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens: 1,
+        n_kv_heads: BOLT_KV_HEADS,
+        is_mixed_v2: false,
+        layers: vec![MkkvLayer {
+            layer_id: 23,
+            head_dim: BOLT_GLOBAL_HEAD_DIM,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data: kd,
+            v_data: vd,
+            k_scales_f16: ks,
+            v_scales_f16: vs,
+        }],
+    };
+    let blob = encode_mkkv_v1(&page).unwrap();
+    let p_path = dir.path().join("ok.mkkv");
+    fs::write(&p_path, &blob).unwrap();
+
+    // 1. Disabled by default fails closed.
+    assert!(matches!(
+        load_page(
+            &MongrelRequest {
+                page_path: p_path.clone(),
+                ..MongrelRequest::default()
+            },
+            &MongrelConfig::default()
+        ),
+        Err(MongrelError::Disabled)
+    ));
+
+    let cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+
+    // 2. Traversal, NUL tenant, explicit pins on manifest-less page all fail closed.
+    assert!(load_page(
+        &MongrelRequest {
+            page_path: PathBuf::from("../ok.mkkv"),
+            ..MongrelRequest::default()
+        },
+        &cfg
+    )
+    .is_err());
+    assert!(verify_bytes(
+        &blob,
+        None,
+        None,
+        &MongrelRequest {
+            tenant_id: Some("bad\0id".into()),
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &PageSecurityPolicy::default()
+    )
+    .is_err());
+    assert!(load_page(
+        &MongrelRequest {
+            page_path: PathBuf::from("ok.mkkv"),
+            base_fingerprint: Some("a".repeat(64)),
+            ..MongrelRequest::default()
+        },
+        &cfg
+    )
+    .is_err());
+    assert!(load_page(
+        &MongrelRequest {
+            page_path: PathBuf::from("ok.mkkv"),
+            system_prompt_sha256: Some(sha256_hex(b"sys")),
+            ..MongrelRequest::default()
+        },
+        &cfg
+    )
+    .is_err());
+
+    // 3. Normative section-5 isolation salt (including non-zero captured_origin) + standard escape.
+    assert_eq!(
+        escape_cache_salt("mongrelkv:spoof"),
+        "standard:mongrelkv:spoof"
+    );
+    let orig = verify_bytes(
+        &blob,
+        None,
+        None,
+        &MongrelRequest {
+            captured_origin: Some(4),
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &PageSecurityPolicy::default(),
+    )
+    .unwrap();
+    let expected_salt =
+        try_compute_prefix_cache_isolation_salt("", &[sha256_hex(&blob).as_str()], None, None, 0)
+            .unwrap();
+    assert_eq!(orig.isolation_salt, expected_salt);
+
+    // 4. POSIX symlink, FIFO, and HMAC key file 0644/0600/symlink enforcement.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sym_page = dir.path().join("sym.mkkv");
+        std::os::unix::fs::symlink(&p_path, &sym_page).unwrap();
+        assert!(load_page(
+            &MongrelRequest {
+                page_path: sym_page,
+                ..MongrelRequest::default()
+            },
+            &cfg
+        )
+        .is_err());
+
+        let fifo = dir.path().join("trap.mkkv");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(load_page(
+                &MongrelRequest {
+                    page_path: PathBuf::from("trap.mkkv"),
+                    ..MongrelRequest::default()
+                },
+                &cfg
+            )
+            .is_err());
+        }
+
+        let key_path = dir.path().join("hmac.key");
+        fs::write(&key_path, "00112233445566778899aabbccddeeff\n").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_hmac_key_file(&key_path, "test").is_err());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_hmac_key_file(&key_path, "test").unwrap().len(), 16);
+
+        let sym_key = dir.path().join("sym.key");
+        std::os::unix::fs::symlink(&key_path, &sym_key).unwrap();
+        assert!(read_hmac_key_file(&sym_key, "test").is_err());
+
+        // Symlinked mindfall_base_fingerprint.json fails closed.
+        let model_dir = dir.path().join("model_sym");
+        fs::create_dir_all(&model_dir).unwrap();
+        let real_fp = dir.path().join("real_fp.json");
+        fs::write(
+            &real_fp,
+            serde_json::to_vec(&BaseFingerprint {
+                schema: Some(BASE_FINGERPRINT_SCHEMA_V2.into()),
+                vo_basis_sha256: Some("b".repeat(64)),
+                is_oscar_rv_folded: Some(true),
+                ..BaseFingerprint::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_fp, model_dir.join(BASE_FINGERPRINT_FILENAME)).unwrap();
+        let mut cfg_fp = cfg.clone();
+        assert!(cfg_fp.apply_model_dir_base_fingerprint(&model_dir).is_err());
+    }
+
+    // 5. Real mindfall_base_fingerprint.json auto-load & conflict rejection.
+    let model_dir = dir.path().join("model_real");
+    fs::create_dir_all(&model_dir).unwrap();
+    let fp_vo = "c".repeat(64);
+    fs::write(
+        model_dir.join(BASE_FINGERPRINT_FILENAME),
+        serde_json::to_vec(&BaseFingerprint {
+            schema: Some(BASE_FINGERPRINT_SCHEMA_V2.into()),
+            vo_basis_sha256: Some(fp_vo.clone()),
+            is_oscar_rv_folded: Some(true),
+            ..BaseFingerprint::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut cfg_ok = cfg.clone();
+    assert!(cfg_ok.apply_model_dir_base_fingerprint(&model_dir).unwrap());
+    assert_eq!(
+        cfg_ok.policy.expected_base_fingerprint.as_deref(),
+        Some(fp_vo.as_str())
+    );
+    assert_eq!(cfg_ok.policy.expected_is_oscar_rv_folded, Some(true));
+
+    let mut cfg_conflict = cfg.clone();
+    cfg_conflict.policy.expected_base_fingerprint = Some("d".repeat(64));
+    assert!(cfg_conflict
+        .apply_model_dir_base_fingerprint(&model_dir)
+        .is_err());
+
+    // 6. Signed manifest + combined .raw checksum + system_prompt binding.
+    let hmac_key = b"lux-test-hmac-key-32-bytes-00000".to_vec();
+    let raw_bytes = b"document payload for combined checksum";
+    let sys_prompt = "You are Lux.";
+    let mut man = MemoryPageManifest {
+        memory_id: 7,
+        content_hash: sha256_hex(raw_bytes),
+        checksum: compute_combined_page_checksum(raw_bytes, Some(&blob)),
+        system_prompt_sha256: Some(sha256_hex(sys_prompt.as_bytes())),
+        base_fingerprint: Some(BaseFingerprint {
+            schema: Some(BASE_FINGERPRINT_SCHEMA_V2.into()),
+            vo_basis_sha256: Some(fp_vo.clone()),
+            is_oscar_rv_folded: Some(true),
+            ..BaseFingerprint::default()
+        }),
+        ..MemoryPageManifest::default()
+    };
+    man.sign_hmac(&hmac_key).unwrap();
+    fs::write(dir.path().join("ok.raw"), raw_bytes).unwrap();
+    fs::write(
+        dir.path().join("ok.manifest.json"),
+        serde_json::to_vec(&man).unwrap(),
+    )
+    .unwrap();
+
+    cfg_ok.policy.manifest_hmac_key = Some(hmac_key);
+    cfg_ok.policy.require_manifest = true;
+    cfg_ok.policy.require_checksum = true;
+    cfg_ok.policy.require_system_prompt_sha256 = true;
+    assert!(load_page(
+        &MongrelRequest {
+            page_path: PathBuf::from("ok.mkkv"),
+            system_prompt: Some(sys_prompt.into()),
+            ..MongrelRequest::default()
+        },
+        &cfg_ok
+    )
+    .is_ok());
+    assert!(load_page(
+        &MongrelRequest {
+            page_path: PathBuf::from("ok.mkkv"),
+            system_prompt: Some("wrong system prompt".into()),
+            ..MongrelRequest::default()
+        },
+        &cfg_ok
+    )
+    .is_err());
+
+    // 7. Dynamic official MongrelKV conformance/vectors.json (sibling repo when present).
+    let conf_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance");
+    if !conf_dir.join("vectors.json").is_file() {
+        return;
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(&fs::read(conf_dir.join("vectors.json")).unwrap()).unwrap();
+
+    let pos = root["positive"].as_array().unwrap();
+    assert_eq!(pos.len(), 11);
+    for v in pos {
+        let bytes = fs::read(conf_dir.join(v["path"].as_str().unwrap())).unwrap();
+        assert_eq!(sha256_hex(&bytes), v["sha256"].as_str().unwrap());
+        assert_eq!(crc32_ieee(&bytes), v["crc32"].as_u64().unwrap() as u32);
+        match v["format"].as_str().unwrap() {
+            "MKKV" => {
+                let p = decode_mkkv(&bytes).unwrap();
+                assert_eq!(p.n_tokens, v["n_tokens"].as_u64().unwrap() as u32);
+                for l in &p.layers {
+                    let (k, val) =
+                        dequantize_mkkv_layer_to_f32(l, p.quant, p.n_tokens, p.n_kv_heads).unwrap();
+                    assert!(k.iter().chain(&val).all(|x| x.is_finite()));
+                }
+            }
+            "MHSP" => {
+                let p = Qwen4StatePage::decode(&bytes).unwrap();
+                assert_eq!(p.envelope.n_pos, v["n_pos"].as_u64().unwrap() as u32);
+            }
+            "CHSP" => {
+                let p = CascadeStatePage::decode(&bytes).unwrap();
+                assert_eq!(p.envelope.n_pos, v["n_pos"].as_u64().unwrap() as u32);
+            }
+            other => panic!("unexpected conformance format {other}"),
+        }
+    }
+
+    let neg = root["negative"].as_array().unwrap();
+    assert!(neg.len() >= 33);
+    for v in neg {
+        let bytes = fs::read(conf_dir.join(v["path"].as_str().unwrap())).unwrap();
+        let bad = match PageFormat::detect(&bytes) {
+            Ok(PageFormat::Mkkv) => decode_mkkv(&bytes).is_err(),
+            Ok(PageFormat::Mhsp) => Qwen4StatePage::decode(&bytes).is_err(),
+            Ok(PageFormat::Chsp) => CascadeStatePage::decode(&bytes).is_err(),
+            Err(_) => true,
+        };
+        assert!(bad, "negative fixture must fail: {}", v["path"]);
+    }
+
+    let rope_vecs = root["rope"].as_array().unwrap();
+    assert_eq!(rope_vecs.len(), 3);
+    for v in rope_vecs {
+        let style = match v["style"].as_str().unwrap() {
+            "gemma4_proportional" => RopeStyle::Gemma4Proportional,
+            "neox" => RopeStyle::NeoX,
+            "norm" => RopeStyle::Norm,
+            other => panic!("unknown style {other}"),
+        };
+        let mut inp = read_f32_le_file(&conf_dir.join(v["input_f32_path"].as_str().unwrap()));
+        let exp = read_f32_le_file(&conf_dir.join(v["expected_f32_path"].as_str().unwrap()));
+        let head_dim = v["head_dim"].as_u64().unwrap() as usize;
+        let tol = v["max_abs_tol"].as_f64().unwrap() as f32;
+        let tbl = PartialRopeDeltaTable::new_with_options(
+            v["delta_pos"].as_i64().unwrap() as i128,
+            head_dim,
+            v["rope_dim"].as_u64().unwrap() as usize,
+            v["rope_base"].as_f64().unwrap(),
+            style,
+            v["freq_scale"].as_f64().unwrap(),
+            None,
+        )
+        .unwrap();
+        for head in inp.chunks_exact_mut(head_dim) {
+            tbl.apply_in_place(head).unwrap();
+        }
+        for (a, b) in inp.iter().zip(&exp) {
+            assert!((a - b).abs() <= tol, "rope vector {} diff > {tol}", v["id"]);
+        }
+    }
+
+    let sec = &root["security"];
+    let bb = &sec["bound_bundle"];
+    let bb_page = fs::read(conf_dir.join(bb["page_path"].as_str().unwrap())).unwrap();
+    let bb_raw = fs::read(conf_dir.join(bb["raw_path"].as_str().unwrap())).unwrap();
+    let bb_man = parse_manifest_json(
+        &fs::read(conf_dir.join(bb["manifest_path"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    let bb_dec = decode_mkkv(&bb_page).unwrap();
+    let bb_pol = PageSecurityPolicy {
+        expected_crc32: Some(bb["expected_crc32"].as_u64().unwrap() as u32),
+        expected_sha256: Some(bb["expected_page_sha256"].as_str().unwrap().into()),
+        expected_system_prompt_sha256: Some(
+            bb["expected_system_prompt_sha256"].as_str().unwrap().into(),
+        ),
+        expected_base_fingerprint: Some(bb["expected_vo_basis_sha256"].as_str().unwrap().into()),
+        expected_is_oscar_rv_folded: bb["expected_is_oscar_rv_folded"].as_bool(),
+        manifest_hmac_key: Some(bb["hmac_key_utf8"].as_str().unwrap().as_bytes().to_vec()),
+        require_manifest: true,
+        require_checksum: true,
+        require_system_prompt_sha256: true,
+        require_base_fingerprint: true,
+        ..PageSecurityPolicy::default()
+    };
+    verify_page_security(
+        &bb_page,
+        &bb_pol,
+        Some(&bb_man),
+        Some(&bb_raw),
+        Some(&bb_dec),
+        None,
+        Some(bb["expected_system_prompt_sha256"].as_str().unwrap()),
+        Some(bb["expected_vo_basis_sha256"].as_str().unwrap()),
+    )
+    .unwrap();
+
+    let salt_g = &sec["cache_salt_golden"];
+    let refs: Vec<&str> = salt_g["page_sha256s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    let got_salt = try_compute_prefix_cache_isolation_salt(
+        salt_g["tenant_id"].as_str().unwrap(),
+        &refs,
+        salt_g["system_prompt_sha256"].as_str(),
+        salt_g["base_fingerprint"].as_str(),
+        salt_g["pos_offset"].as_u64().unwrap() as u32,
+    )
+    .unwrap();
+    assert_eq!(got_salt, salt_g["expected_salt"].as_str().unwrap());
+    assert_eq!(
+        escape_standard_cache_salt("mongrelkv:spoof"),
+        "standard:mongrelkv:spoof"
+    );
+
+    let hmac_g = &sec["hmac_golden"];
+    let hkey = hmac_g["hmac_key_utf8"].as_str().unwrap().as_bytes();
+    for mf_key in ["manifest_path", "pretty_manifest_path"] {
+        let mbytes = fs::read(conf_dir.join(hmac_g[mf_key].as_str().unwrap())).unwrap();
+        let man = parse_manifest_json(&mbytes).unwrap();
+        assert_eq!(
+            man.manifest_hmac_hex.as_deref(),
+            hmac_g["expected_hmac_hex"].as_str()
+        );
+        man.verify_hmac(hkey).unwrap();
+    }
+
+    let neg_sec = root["negative_security"].as_array().unwrap();
+    assert_eq!(neg_sec.len(), 8);
+    for entry in neg_sec {
+        let id = entry["id"].as_str().unwrap();
+        match id {
+            "corrupt_crc32" => {
+                let bytes = fs::read(conf_dir.join(entry["page_path"].as_str().unwrap())).unwrap();
+                let pol = PageSecurityPolicy {
+                    expected_crc32: Some(entry["expected_crc32"].as_u64().unwrap() as u32),
+                    ..PageSecurityPolicy::default()
+                };
+                assert!(
+                    verify_page_security(&bytes, &pol, None, None, None, None, None, None).is_err()
+                );
+            }
+            "wrong_hmac_key" => {
+                let mbytes =
+                    fs::read(conf_dir.join(entry["manifest_path"].as_str().unwrap())).unwrap();
+                let man = parse_manifest_json(&mbytes).unwrap();
+                let wk = entry["wrong_hmac_key_utf8"].as_str().unwrap().as_bytes();
+                assert!(man.verify_hmac(wk).is_err());
+            }
+            "system_prompt_sha256_mismatch" => {
+                let pb = fs::read(conf_dir.join(entry["page_path"].as_str().unwrap())).unwrap();
+                let rb = fs::read(conf_dir.join(entry["raw_path"].as_str().unwrap())).unwrap();
+                let man = parse_manifest_json(
+                    &fs::read(conf_dir.join(entry["manifest_path"].as_str().unwrap())).unwrap(),
+                )
+                .unwrap();
+                let dec = decode_mkkv(&pb).unwrap();
+                assert!(verify_page_security(
+                    &pb,
+                    &PageSecurityPolicy::default(),
+                    Some(&man),
+                    Some(&rb),
+                    Some(&dec),
+                    None,
+                    entry["wrong_system_prompt_sha256"].as_str(),
+                    None
+                )
+                .is_err());
+            }
+            "base_fingerprint_mismatch" => {
+                let pb = fs::read(conf_dir.join(entry["page_path"].as_str().unwrap())).unwrap();
+                let rb = fs::read(conf_dir.join(entry["raw_path"].as_str().unwrap())).unwrap();
+                let man = parse_manifest_json(
+                    &fs::read(conf_dir.join(entry["manifest_path"].as_str().unwrap())).unwrap(),
+                )
+                .unwrap();
+                let dec = decode_mkkv(&pb).unwrap();
+                assert!(verify_page_security(
+                    &pb,
+                    &PageSecurityPolicy::default(),
+                    Some(&man),
+                    Some(&rb),
+                    Some(&dec),
+                    None,
+                    None,
+                    entry["wrong_vo_basis_sha256"].as_str()
+                )
+                .is_err());
+            }
+            "manifest_less_provenance_bypass" => {
+                let pb = fs::read(conf_dir.join(entry["page_path"].as_str().unwrap())).unwrap();
+                let dec = decode_mkkv(&pb).unwrap();
+                let pol = PageSecurityPolicy {
+                    expected_system_prompt_sha256: entry["expected_system_prompt_sha256"]
+                        .as_str()
+                        .map(str::to_string),
+                    expected_base_fingerprint: entry["expected_vo_basis_sha256"]
+                        .as_str()
+                        .map(str::to_string),
+                    ..PageSecurityPolicy::default()
+                };
+                assert!(
+                    verify_page_security(&pb, &pol, None, None, Some(&dec), None, None, None)
+                        .is_err()
+                );
+            }
+            "unbound_hmac_manifest" => {
+                let pb = fs::read(conf_dir.join(entry["page_path"].as_str().unwrap())).unwrap();
+                let rb = fs::read(conf_dir.join(entry["raw_path"].as_str().unwrap())).unwrap();
+                let man = parse_manifest_json(
+                    &fs::read(conf_dir.join(entry["manifest_path"].as_str().unwrap())).unwrap(),
+                )
+                .unwrap();
+                let dec = decode_mkkv(&pb).unwrap();
+                let pol = PageSecurityPolicy {
+                    manifest_hmac_key: Some(
+                        entry["hmac_key_utf8"].as_str().unwrap().as_bytes().to_vec(),
+                    ),
+                    ..PageSecurityPolicy::default()
+                };
+                assert!(verify_page_security(
+                    &pb,
+                    &pol,
+                    Some(&man),
+                    Some(&rb),
+                    Some(&dec),
+                    None,
+                    None,
+                    None
+                )
+                .is_err());
+            }
+            "unknown_field_manifest" | "duplicate_key_manifest" => {
+                let mbytes =
+                    fs::read(conf_dir.join(entry["manifest_path"].as_str().unwrap())).unwrap();
+                assert!(parse_manifest_json(&mbytes).is_err(), "{id} must reject");
+            }
+            other => panic!("unhandled negative_security vector {other}"),
+        }
+    }
+}
+
+fn read_f32_le_file(path: &Path) -> Vec<f32> {
+    let raw = fs::read(path).unwrap();
+    assert_eq!(raw.len() % 4, 0);
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    let mut i = 0;
+    while i < raw.len() {
+        out.push(f32::from_le_bytes([
+            raw[i],
+            raw[i + 1],
+            raw[i + 2],
+            raw[i + 3],
+        ]));
+        i += 4;
+    }
+    out
+}

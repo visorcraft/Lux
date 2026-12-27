@@ -8,3 +8,10 @@ publish = false
 lux-verified-core = { path = "../lux-verified-core" }
 lux-math = { path = "../lux-math" }
 lux-kv = { path = "../lux-kv" }
+mongrelkv = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"

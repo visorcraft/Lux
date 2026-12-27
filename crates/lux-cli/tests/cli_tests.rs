@@ -11,6 +11,17 @@ use lux_model::gguf_codec::{
     read_photon_sidecar_tensors, write_gguf_v3, GgufValue, GgufWriteTensor, GGML_TYPE_F32,
     GGUF_DEFAULT_ALIGNMENT,
 };
+use lux_model::mongrelkv::codec::security::{
+    compute_combined_page_checksum, parse_manifest_json, sha256_bytes, sha256_hex,
+    BASE_FINGERPRINT_FILENAME, BASE_FINGERPRINT_SCHEMA_V2,
+};
+use lux_model::mongrelkv::codec::{
+    encode_mkkv_v2_with_options, quantize_f32_to_f16_bytes, quantize_mkkv_tensor, HybridEnvelope,
+    HybridFamily, HybridRecurrentQuant, KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope,
+    Qwen4GdnState, Qwen4Header, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
+    MHSP_KV_TYPE_F16, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_KV,
+};
 use lux_model::profile::{parse_json, JsonValue};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -64,7 +75,12 @@ fn parse_stdout_json(out: &Output) -> JsonValue {
     })
 }
 
-fn write_sample_gguf(path: &Path, arch: &str, extra_meta: &[(String, GgufValue)], tensor_names: &[&str]) {
+fn write_sample_gguf(
+    path: &Path,
+    arch: &str,
+    extra_meta: &[(String, GgufValue)],
+    tensor_names: &[&str],
+) {
     let mut meta = BTreeMap::new();
     meta.insert(
         "general.architecture".to_string(),
@@ -135,7 +151,10 @@ fn cli_info_reports_version_capabilities_verified_core_and_gpu_guard() {
         Some("lux-verified-core")
     );
     assert_eq!(vc.get("no_std").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(vc.get("bf16_bytes_d128").and_then(JsonValue::as_u64), Some(512));
+    assert_eq!(
+        vc.get("bf16_bytes_d128").and_then(JsonValue::as_u64),
+        Some(512)
+    );
     assert_eq!(
         vc.get("k8v4_bytes_d128_g32").and_then(JsonValue::as_u64),
         Some(208)
@@ -150,7 +169,9 @@ fn cli_benchmark_cpu_runs_both_photon_semigroup_and_ragged_deterministically() {
     assert_eq!(j1.get("device").and_then(JsonValue::as_str), Some("cpu"));
     assert_eq!(j1.get("steps").and_then(JsonValue::as_u64), Some(4));
 
-    let ps1 = j1.get("photon_semigroup").expect("photon_semigroup section");
+    let ps1 = j1
+        .get("photon_semigroup")
+        .expect("photon_semigroup section");
     assert_eq!(
         ps1.get("cache_engine").and_then(JsonValue::as_str),
         Some("PhotonSemigroup")
@@ -188,7 +209,8 @@ fn cli_benchmark_cpu_runs_both_photon_semigroup_and_ragged_deterministically() {
     let out2 = run_lux(&["benchmark-cpu", "--steps=4"]);
     let j2 = parse_stdout_json(&out2);
     assert_eq!(
-        j2.get("photon_semigroup").and_then(|p| p.get("generated_ids")),
+        j2.get("photon_semigroup")
+            .and_then(|p| p.get("generated_ids")),
         Some(&JsonValue::Array(ps_ids1.to_vec()))
     );
     assert_eq!(
@@ -225,7 +247,8 @@ fn cli_gguf_view_resolves_single_and_sharded_gguf_and_writes_manifest() {
         &["blk.0.attn_v.weight"],
     );
 
-    let expected_bytes = fs::metadata(&shard1).unwrap().len() + fs::metadata(&shard2).unwrap().len();
+    let expected_bytes =
+        fs::metadata(&shard1).unwrap().len() + fs::metadata(&shard2).unwrap().len();
 
     let shard2_str = shard2.to_str().unwrap();
     let manifest_str = manifest_path.to_str().unwrap();
@@ -242,14 +265,20 @@ fn cli_gguf_view_resolves_single_and_sharded_gguf_and_writes_manifest() {
         json.get("architecture").and_then(JsonValue::as_str),
         Some("qwen35")
     );
-    assert_eq!(json.get("is_sharded").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        json.get("is_sharded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
     assert_eq!(json.get("split_count").and_then(JsonValue::as_u64), Some(2));
     assert_eq!(json.get("shard_count").and_then(JsonValue::as_u64), Some(2));
     assert_eq!(
         json.get("shards_complete").and_then(JsonValue::as_bool),
         Some(true)
     );
-    assert_eq!(json.get("tensor_count").and_then(JsonValue::as_u64), Some(3));
+    assert_eq!(
+        json.get("tensor_count").and_then(JsonValue::as_u64),
+        Some(3)
+    );
     assert_eq!(
         json.get("total_bytes").and_then(JsonValue::as_u64),
         Some(expected_bytes)
@@ -259,7 +288,9 @@ fn cli_gguf_view_resolves_single_and_sharded_gguf_and_writes_manifest() {
     let manifest_raw = fs::read_to_string(&manifest_path).expect("read manifest");
     let manifest_json = parse_json(&manifest_raw).expect("manifest must be valid JSON");
     assert_eq!(
-        manifest_json.get("tensor_count").and_then(JsonValue::as_u64),
+        manifest_json
+            .get("tensor_count")
+            .and_then(JsonValue::as_u64),
         Some(3)
     );
     let tensors = manifest_json
@@ -302,8 +333,8 @@ fn cli_gguf_convert_writes_sidecar_and_enforces_force_fresh_guard() {
     );
     assert!(sidecar_out.exists());
 
-    let (hdr, tensors) = read_photon_sidecar_tensors(&sidecar_out)
-        .expect("written sidecar must decode cleanly");
+    let (hdr, tensors) =
+        read_photon_sidecar_tensors(&sidecar_out).expect("written sidecar must decode cleanly");
     assert!(hdr.has_embedded_photon());
     assert_eq!(tensors.len(), 2);
 
@@ -347,8 +378,8 @@ fn cli_gguf_convert_writes_sidecar_and_enforces_force_fresh_guard() {
         j3.get("force_fresh").and_then(JsonValue::as_bool),
         Some(true)
     );
-    let (_hdr2, tensors2) = read_photon_sidecar_tensors(&sidecar_out)
-        .expect("overwritten sidecar must decode cleanly");
+    let (_hdr2, tensors2) =
+        read_photon_sidecar_tensors(&sidecar_out).expect("overwritten sidecar must decode cleanly");
     assert_eq!(tensors2.len(), 2);
 }
 
@@ -373,7 +404,8 @@ fn cli_giant_plan_supports_deepseek_qwen38_and_inkling2() {
         Some("k8v4")
     );
     assert_eq!(
-        j_ds.get("recommended_max_context").and_then(JsonValue::as_u64),
+        j_ds.get("recommended_max_context")
+            .and_then(JsonValue::as_u64),
         Some(1_048_576)
     );
     assert_eq!(
@@ -561,11 +593,418 @@ fn cli_gguf_view_single_file_and_sidecar() {
         sidecar.to_str().unwrap(),
     ]);
     let j = parse_stdout_json(&view);
-    assert_eq!(j.get("is_sharded").and_then(JsonValue::as_bool), Some(false));
+    assert_eq!(
+        j.get("is_sharded").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     assert_eq!(j.get("shard_count").and_then(JsonValue::as_u64), Some(1));
     assert_eq!(j.get("tensor_count").and_then(JsonValue::as_u64), Some(2));
     assert_eq!(
         j.get("sidecar_photon_tensors").and_then(JsonValue::as_u64),
         Some(2)
     );
+}
+
+fn build_cli_mkkv_v2_blob(n_tokens: u32) -> Vec<u8> {
+    let elems = (n_tokens as usize) * 2 * 32;
+    let layers = (0u16..24)
+        .map(|lid| {
+            let q = if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                KvQuantKind::Int4Group32
+            };
+            let (kd, ks) = quantize_mkkv_tensor(&vec![0.15f32; elems], q).unwrap();
+            let (vd, vs) = quantize_mkkv_tensor(&vec![-0.1f32; elems], q).unwrap();
+            MkkvLayer {
+                layer_id: lid,
+                head_dim: 32,
+                is_global: MongrelKvScope::is_global_layer(lid),
+                quant: Some(q),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            }
+        })
+        .collect();
+    encode_mkkv_v2_with_options(
+        &MkkvPage {
+            scope: MongrelKvScope::Full0To23,
+            quant: KvQuantKind::Int4Group32,
+            group_size: 0,
+            n_tokens,
+            n_kv_heads: 2,
+            is_mixed_v2: true,
+            layers,
+        },
+        false,
+    )
+    .unwrap()
+}
+
+fn build_cli_mhsp_v2_blob(n_pos: u32) -> Vec<u8> {
+    let conv_dim = 2 * 2 * 8 + 4 * 8;
+    let mut layers = Vec::new();
+    for lid in 0u16..3 {
+        layers.push(Qwen4LayerState {
+            row: Qwen4LayerRow {
+                layer_id: lid,
+                layer_type: MHSP_LAYER_TYPE_GDN,
+                presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                pool_stride: 1,
+                n_pool: n_pos,
+                reserved: 0,
+            },
+            gdn: Some(Qwen4GdnState {
+                conv_state: Some(vec![0.05f32; 3 * conv_dim]),
+                state: Some(vec![0.02f32; 4 * 8 * 8]),
+            }),
+            k_bytes: None,
+            v_bytes: None,
+            indexer: None,
+        });
+    }
+    layers.push(Qwen4LayerState {
+        row: Qwen4LayerRow {
+            layer_id: 3,
+            layer_type: MHSP_LAYER_TYPE_QSA,
+            presence: MHSP_PRESENCE_KV,
+            pool_stride: 1,
+            n_pool: n_pos,
+            reserved: 0,
+        },
+        gdn: None,
+        k_bytes: Some(
+            quantize_f32_to_f16_bytes(&vec![0.1f32; (n_pos as usize) * 2 * 8], "k").unwrap(),
+        ),
+        v_bytes: Some(
+            quantize_f32_to_f16_bytes(&vec![-0.1f32; (n_pos as usize) * 2 * 8], "v").unwrap(),
+        ),
+        indexer: None,
+    });
+    let tok_hist: Vec<i32> = (1..=n_pos as i32).collect();
+    let tok_bytes: Vec<u8> = tok_hist.iter().flat_map(|t| t.to_le_bytes()).collect();
+    Qwen4StatePage {
+        envelope: HybridEnvelope::new_with_quant(
+            HybridFamily::Qwen4,
+            n_pos,
+            2048,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            sha256_bytes(&tok_bytes),
+            HybridRecurrentQuant::Int8Group32,
+        ),
+        header: Qwen4Header {
+            hidden: 32,
+            n_layers: 4,
+            n_qsa: 1,
+            n_gdn: 3,
+            n_kv_heads: 2,
+            head_dim: 8,
+            idx_hd: 0,
+            idx_kpool: 0,
+            ple_index: 0,
+            hc: 1,
+            gdn_nk: 2,
+            gdn_nv: 4,
+            gdn_dk: 8,
+            gdn_dv: 8,
+            gdn_dconv: 4,
+            ple_conv_k: 1,
+            ple_ngram: 1,
+            vocab: 256,
+            kv_type: Qwen4KvType::from_u8(MHSP_KV_TYPE_F16).unwrap(),
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        },
+        tok_hist,
+        ple_conv: Vec::new(),
+        layers,
+        last_h_nextn: vec![0.0f32; 32],
+    }
+    .encode_with_quant(HybridRecurrentQuant::Int8Group32)
+    .unwrap()
+}
+
+#[test]
+fn cli_gguf_run_mongrelkv_mhsp_mkkv_and_security_guards() {
+    let tmp = TempDirGuard::new("mongrelkv_cli");
+    let pages_dir = tmp.path().join("pages");
+    let model_dir = tmp.path().join("model");
+    fs::create_dir_all(&pages_dir).unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+
+    let gguf_file = model_dir.join("qwen35.gguf");
+    write_sample_gguf(&gguf_file, "qwen35", &[], &["blk.0.attn_q.weight"]);
+
+    // Write local model mindfall_base_fingerprint.json + signed MHSP v2 page + 0600 HMAC key.
+    let vo_fp = "a".repeat(64);
+    fs::write(
+        model_dir.join(BASE_FINGERPRINT_FILENAME),
+        format!(
+            "{{\"schema\":\"{BASE_FINGERPRINT_SCHEMA_V2}\",\"vo_basis_sha256\":\"{vo_fp}\",\"is_oscar_rv_folded\":true}}"
+        ),
+    )
+    .unwrap();
+
+    let mhsp_blob = build_cli_mhsp_v2_blob(4);
+    let mhsp_path = pages_dir.join("state.mhsp");
+    let raw_bytes = b"hybrid state doc";
+    let sys_prompt = "Lux CLI system";
+    let hmac_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let hmac_key: Vec<u8> = (0..hmac_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hmac_hex[i..i + 2], 16).unwrap())
+        .collect();
+    let content_hash = sha256_hex(raw_bytes);
+    let checksum = compute_combined_page_checksum(raw_bytes, Some(&mhsp_blob));
+    let sys_sha = sha256_hex(sys_prompt.as_bytes());
+    let unsigned_json = format!(
+        "{{\
+            \"memory_id\":42,\
+            \"revision_id\":1,\
+            \"parent_id\":null,\
+            \"lineage_id\":1,\
+            \"principal_scope\":[0,0],\
+            \"policy_generation\":1,\
+            \"transaction_generation\":1,\
+            \"valid_from_ts\":0,\
+            \"valid_to_ts\":0,\
+            \"content_hash\":\"{content_hash}\",\
+            \"source_byte_ranges\":[],\
+            \"tokenizer_fingerprint\":\"{}\",\
+            \"token_ids\":[1,2,3,4],\
+            \"byte_token_map\":[],\
+            \"embedder_fingerprint\":\"\",\
+            \"representation_kind\":\"mhsp\",\
+            \"model_fingerprint\":\"{}\",\
+            \"adapter_fingerprint\":\"{}\",\
+            \"layer_set\":[0,1,2,3],\
+            \"shape\":[4,2,8],\
+            \"dtype\":\"f16\",\
+            \"quantization\":\"int8_g32\",\
+            \"position_contract\":\"native\",\
+            \"payload_reference\":\"state.mhsp\",\
+            \"checksum\":\"{checksum}\",\
+            \"system_prompt_sha256\":\"{sys_sha}\",\
+            \"base_fingerprint\":{{\"schema\":\"{BASE_FINGERPRINT_SCHEMA_V2}\",\"vo_basis_sha256\":\"{vo_fp}\",\"is_oscar_rv_folded\":true}}\
+        }}",
+        "22".repeat(32),
+        "11".repeat(32),
+        "33".repeat(32),
+    );
+    let mut parsed_man = parse_manifest_json(unsigned_json.as_bytes()).unwrap();
+    parsed_man.sign_hmac(&hmac_key).unwrap();
+    let sig = parsed_man.manifest_hmac_hex.unwrap();
+    let signed_json = format!(
+        "{},\"manifest_hmac_hex\":\"{sig}\"}}",
+        &unsigned_json[..unsigned_json.len() - 1]
+    );
+    fs::write(&mhsp_path, &mhsp_blob).unwrap();
+    fs::write(pages_dir.join("state.raw"), raw_bytes).unwrap();
+    fs::write(pages_dir.join("state.manifest.json"), &signed_json).unwrap();
+
+    let key_file = tmp.path().join("hmac.key");
+    fs::write(&key_file, format!("{hmac_hex}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 1. Disabled by default: passing --mongrel-kv-page without --enable-mongrel-kv-dir fails closed.
+    let disabled = run_lux(&[
+        "gguf-run",
+        "--mongrel-kv-page",
+        mhsp_path.to_str().unwrap(),
+        "--prompt",
+        "query",
+    ]);
+    assert!(!disabled.status.success());
+
+    // 2. Real MHSP v2 CLI run on Qwen3.5 Hybrid with signed manifest, 0600 key, and model base fp.
+    for mode in ["ragged", "photon"] {
+        let out = run_lux(&[
+            "gguf-run",
+            "--gguf",
+            gguf_file.to_str().unwrap(),
+            "--model-arch",
+            "qwen35-hybrid",
+            "--cache-mode",
+            mode,
+            "--enable-mongrel-kv-dir",
+            pages_dir.to_str().unwrap(),
+            "--mongrel-kv-page",
+            "state.mhsp",
+            "--mongrel-kv-require-manifest",
+            "--mongrel-kv-require-checksum",
+            "--mongrel-kv-require-system-prompt-sha256",
+            "--mongrel-kv-system-prompt",
+            sys_prompt,
+            "--mongrel-kv-hmac-key-file",
+            key_file.to_str().unwrap(),
+            "--prompt",
+            "hello",
+            "--max-new-tokens",
+            "4",
+        ]);
+        let j = parse_stdout_json(&out);
+        let mk = j.get("mongrel_kv").expect("mongrel_kv section");
+        assert_eq!(mk.get("format").and_then(JsonValue::as_str), Some("MHSP"));
+        assert_eq!(mk.get("n_tokens").and_then(JsonValue::as_u64), Some(4));
+        assert!(mk
+            .get("isolation_salt")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .starts_with("mongrelkv:"));
+        assert_eq!(
+            mk.get("deltanet_layers")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            mk.get("attn_layers")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // 3. Real MKKV v2 CLI run on Qwen2.5 Dense with pos_offset=4 RoPE rebasing.
+    let mkkv_blob = build_cli_mkkv_v2_blob(4);
+    fs::write(pages_dir.join("dense.mkkv"), &mkkv_blob).unwrap();
+    let out_mkkv = run_lux(&[
+        "gguf-run",
+        "--model-arch",
+        "qwen25-dense",
+        "--cache-mode",
+        "photon",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-page",
+        "dense.mkkv",
+        "--mongrel-kv-pos-offset",
+        "4",
+        "--mongrel-kv-prefix-prompt",
+        "abcd",
+        "--prompt",
+        "query",
+        "--max-new-tokens",
+        "3",
+    ]);
+    let j_mkkv = parse_stdout_json(&out_mkkv);
+    let mk2 = j_mkkv.get("mongrel_kv").expect("mongrel_kv section");
+    assert_eq!(mk2.get("format").and_then(JsonValue::as_str), Some("MKKV"));
+    assert_eq!(mk2.get("pos_offset").and_then(JsonValue::as_u64), Some(4));
+    assert_eq!(
+        mk2.get("attn_layers")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        24
+    );
+
+    // 4. Negative security checks: wrong system prompt, orphan tenant, folded+unfolded conflict,
+    //    HMAC file+env conflict, CUDA guard precedence, and POSIX 0644/symlink checks.
+    assert!(!run_lux(&[
+        "gguf-run",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-page",
+        "state.mhsp",
+        "--mongrel-kv-system-prompt",
+        "WRONG",
+        "--mongrel-kv-hmac-key-file",
+        key_file.to_str().unwrap(),
+    ])
+    .status
+    .success());
+    assert!(!run_lux(&[
+        "gguf-run",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-tenant-id",
+        "orphan",
+    ])
+    .status
+    .success());
+    assert!(!run_lux(&[
+        "gguf-run",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-require-folded-rv",
+        "--mongrel-kv-require-unfolded-rv",
+    ])
+    .status
+    .success());
+    let both_hmac = Command::new(lux_bin())
+        .args([
+            "gguf-run",
+            "--enable-mongrel-kv-dir",
+            pages_dir.to_str().unwrap(),
+            "--mongrel-kv-hmac-key-file",
+            key_file.to_str().unwrap(),
+        ])
+        .env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("MONGREL_KV_HMAC_KEY_HEX", hmac_hex)
+        .output()
+        .unwrap();
+    assert!(!both_hmac.status.success());
+
+    let cuda_blocked = run_lux(&[
+        "gguf-run",
+        "--device",
+        "cuda",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-page",
+        "state.mhsp",
+    ]);
+    assert!(!cuda_blocked.status.success());
+    assert!(String::from_utf8_lossy(&cuda_blocked.stderr).contains("--confirm-gpu"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sym_page = pages_dir.join("sym.mhsp");
+        std::os::unix::fs::symlink(&mhsp_path, &sym_page).unwrap();
+        assert!(!run_lux(&[
+            "gguf-run",
+            "--enable-mongrel-kv-dir",
+            pages_dir.to_str().unwrap(),
+            "--mongrel-kv-page",
+            "sym.mhsp",
+        ])
+        .status
+        .success());
+        let sym_dir = tmp.path().join("sym_pages");
+        std::os::unix::fs::symlink(&pages_dir, &sym_dir).unwrap();
+        assert!(!run_lux(&[
+            "gguf-run",
+            "--enable-mongrel-kv-dir",
+            sym_dir.to_str().unwrap(),
+            "--mongrel-kv-page",
+            "dense.mkkv",
+        ])
+        .status
+        .success());
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!run_lux(&[
+            "gguf-run",
+            "--enable-mongrel-kv-dir",
+            pages_dir.to_str().unwrap(),
+            "--mongrel-kv-page",
+            "state.mhsp",
+            "--mongrel-kv-hmac-key-file",
+            key_file.to_str().unwrap(),
+        ])
+        .status
+        .success());
+    }
 }

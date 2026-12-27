@@ -14,3 +14,6 @@ members = [
 
 [workspace.package]
 edition = "2021"
+
+[workspace.dependencies]
+mongrelkv = { path = "../mongrelkv/rust" }

@@ -27,6 +27,10 @@ use lux_model::gguf_codec::{
     read_photon_sidecar_tensors, read_sharded_gguf_index, write_photon_sidecar_gguf, F32TensorMap,
     GgufValue, GGUF_DEFAULT_ALIGNMENT,
 };
+use lux_model::mongrelkv::{
+    codec::security::parse_hex_32, decode_hex, load_page, parse_base_fingerprint_arg,
+    parse_rope_style, read_hmac_key_file, HydrationReport, MongrelConfig, MongrelRequest,
+};
 use lux_model::runtime::{LuxRuntime, RuntimeConfig};
 use lux_verified_core::quant_pack::{bf16_bytes, k8v4_bytes};
 use lux_verified_core::schedule::{groups_for, sched_of_config, Sched};
@@ -249,6 +253,7 @@ fn cmd_info(args: &[String]) -> Result<CliOutput, CliError> {
                 Json::str("photon_sidecar_force_fresh_guard"),
                 Json::str("speculative_decode_pld_mtp"),
                 Json::str("exstrata_giant_hardware_planner"),
+                Json::str("mongrelkv_v2_hydration"),
             ]),
         ),
         (
@@ -357,12 +362,13 @@ fn cmd_benchmark_cpu(args: &[String]) -> Result<CliOutput, CliError> {
 
     // Deterministic miniature Qwen3.5 Hybrid model (3 DeltaNet + 1 FullAttention layer)
     let vocab_size = 128usize;
-    let weights = TransformerWeights::synthetic_qwen35_hybrid(
-        vocab_size, 4, 32, 64, 4, 2, 8, 8, 2026,
-    );
+    let weights =
+        TransformerWeights::synthetic_qwen35_hybrid(vocab_size, 4, 32, 64, 4, 2, 8, 8, 2026);
     let model_name = weights.profile.name.clone();
     let num_layers = weights.profile.num_hidden_layers;
-    let prompt: Vec<u32> = (0..24usize).map(|t| ((t * 7 + 3) % vocab_size) as u32).collect();
+    let prompt: Vec<u32> = (0..24usize)
+        .map(|t| ((t * 7 + 3) % vocab_size) as u32)
+        .collect();
 
     // Benchmark 1: PhotonSemigroup v0.9 KV cache
     let ps_cfg = PhotonSemigroupConfig {
@@ -428,11 +434,11 @@ fn cmd_benchmark_cpu(args: &[String]) -> Result<CliOutput, CliError> {
                 ),
                 ("forward_passes", Json::Uint(ps_res.forward_passes as u64)),
                 ("prefill_chunks", Json::Uint(ps_res.prefill_chunks as u64)),
-                ("elapsed_ms", Json::Float(round_f64(ps_elapsed_s * 1000.0, 3))),
                 (
-                    "decode_tokens_per_sec",
-                    Json::Float(round_f64(ps_tok_s, 2)),
+                    "elapsed_ms",
+                    Json::Float(round_f64(ps_elapsed_s * 1000.0, 3)),
                 ),
+                ("decode_tokens_per_sec", Json::Float(round_f64(ps_tok_s, 2))),
                 (
                     "generated_ids",
                     Json::array(
@@ -531,9 +537,8 @@ fn cmd_gguf_view(args: &[String]) -> Result<CliOutput, CliError> {
         i += 1;
     }
 
-    let gguf_path = gguf.ok_or_else(|| {
-        CliError::Usage("`lux gguf-view` requires --gguf <path>".to_string())
-    })?;
+    let gguf_path =
+        gguf.ok_or_else(|| CliError::Usage("`lux gguf-view` requires --gguf <path>".to_string()))?;
 
     let index = read_sharded_gguf_index(&gguf_path, true, false)
         .map_err(|e| CliError::Runtime(format!("failed to read GGUF index: {e}")))?;
@@ -574,7 +579,10 @@ fn cmd_gguf_view(args: &[String]) -> Result<CliOutput, CliError> {
                 "primary_path",
                 Json::str(index.primary_path.display().to_string()),
             ),
-            ("gguf_version", Json::Uint(u64::from(index.primary_header.version))),
+            (
+                "gguf_version",
+                Json::Uint(u64::from(index.primary_header.version)),
+            ),
             (
                 "architecture",
                 Json::str(index.primary_header.architecture()),
@@ -640,7 +648,10 @@ fn cmd_gguf_view(args: &[String]) -> Result<CliOutput, CliError> {
                 None => Json::Null,
             },
         ),
-        ("gguf_version", Json::Uint(u64::from(index.primary_header.version))),
+        (
+            "gguf_version",
+            Json::Uint(u64::from(index.primary_header.version)),
+        ),
         (
             "architecture",
             Json::str(index.primary_header.architecture()),
@@ -697,7 +708,9 @@ fn cmd_gguf_convert(args: &[String]) -> Result<CliOutput, CliError> {
                 )?));
             }
             "--out" => {
-                out = Some(PathBuf::from(take_opt_value(args, &mut i, "--out", inline)?));
+                out = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, "--out", inline,
+                )?));
             }
             "--mode" => {
                 mode = take_opt_value(args, &mut i, "--mode", inline)?.to_string();
@@ -719,12 +732,10 @@ fn cmd_gguf_convert(args: &[String]) -> Result<CliOutput, CliError> {
         i += 1;
     }
 
-    let gguf_path = gguf.ok_or_else(|| {
-        CliError::Usage("`lux gguf-convert` requires --gguf <path>".to_string())
-    })?;
-    let out_path = out.ok_or_else(|| {
-        CliError::Usage("`lux gguf-convert` requires --out <path>".to_string())
-    })?;
+    let gguf_path = gguf
+        .ok_or_else(|| CliError::Usage("`lux gguf-convert` requires --gguf <path>".to_string()))?;
+    let out_path =
+        out.ok_or_else(|| CliError::Usage("`lux gguf-convert` requires --out <path>".to_string()))?;
     if mode != "sidecar" {
         return Err(CliError::Usage(format!(
             "unsupported --mode '{mode}'; pure-Rust `lux gguf-convert` supports --mode sidecar"
@@ -735,18 +746,20 @@ fn cmd_gguf_convert(args: &[String]) -> Result<CliOutput, CliError> {
         .map_err(|e| CliError::Runtime(format!("failed to read input GGUF: {e}")))?;
     let existed_before = out_path.exists();
 
-    let (tensors, adapter_source): (F32TensorMap, &str) =
-        if !force_fresh && index.primary_header.has_embedded_photon() {
-            let (_hdr, embedded) = read_photon_sidecar_tensors(&index.primary_path)
-                .map_err(|e| CliError::Runtime(format!("failed to read embedded photon tensors: {e}")))?;
-            if embedded.is_empty() {
-                (default_fresh_sidecar_tensors(), "fresh_identity")
-            } else {
-                (embedded, "embedded_gguf")
-            }
-        } else {
+    let (tensors, adapter_source): (F32TensorMap, &str) = if !force_fresh
+        && index.primary_header.has_embedded_photon()
+    {
+        let (_hdr, embedded) = read_photon_sidecar_tensors(&index.primary_path).map_err(|e| {
+            CliError::Runtime(format!("failed to read embedded photon tensors: {e}"))
+        })?;
+        if embedded.is_empty() {
             (default_fresh_sidecar_tensors(), "fresh_identity")
-        };
+        } else {
+            (embedded, "embedded_gguf")
+        }
+    } else {
+        (default_fresh_sidecar_tensors(), "fresh_identity")
+    };
 
     let mut meta = BTreeMap::new();
     meta.insert(
@@ -946,17 +959,285 @@ fn parse_sched_arg(raw: &str) -> Result<(Sched, &'static str), CliError> {
 
 fn encode_prompt_bytes(prompt: &str, vocab_size: usize) -> Vec<u32> {
     let vs = vocab_size.max(2) as u32;
-    let mut ids: Vec<u32> = prompt.bytes().map(|b| (u32::from(b) % (vs - 1)) + 1).collect();
+    let mut ids: Vec<u32> = prompt
+        .bytes()
+        .map(|b| (u32::from(b) % (vs - 1)) + 1)
+        .collect();
     if ids.is_empty() {
         ids.push(1);
     }
     ids
 }
 
+fn parse_u32_arg(val: &str, flag: &str) -> Result<u32, CliError> {
+    let trimmed = val.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u32>()
+    }
+    .map_err(|_| CliError::Usage(format!("invalid u32 for {flag}: '{val}'")))
+}
+
+#[derive(Default)]
+struct MongrelCliArgs {
+    allowed_dirs: Vec<PathBuf>,
+    page_path: Option<PathBuf>,
+    prefix_prompt: Option<String>,
+    pos_offset: Option<u32>,
+    captured_origin: Option<u32>,
+    expected_crc32: Option<u32>,
+    expected_sha256: Option<String>,
+    system_prompt: Option<String>,
+    system_prompt_sha256: Option<String>,
+    base_fingerprint: Option<String>,
+    tenant_id: Option<String>,
+    require_manifest: bool,
+    require_checksum: bool,
+    require_system_prompt_sha256: bool,
+    expected_base_fingerprint: Option<String>,
+    expected_model_fingerprint: Option<String>,
+    expected_tokenizer_fingerprint: Option<String>,
+    expected_adapter_fingerprint: Option<String>,
+    require_folded_rv: bool,
+    require_unfolded_rv: bool,
+    hmac_key_file: Option<PathBuf>,
+    rope_base: Option<f64>,
+    rope_dim: Option<u32>,
+    rope_style: Option<String>,
+}
+
+impl MongrelCliArgs {
+    fn has_any_option(&self) -> bool {
+        self.page_path.is_some()
+            || self.prefix_prompt.is_some()
+            || self.pos_offset.is_some()
+            || self.captured_origin.is_some()
+            || self.expected_crc32.is_some()
+            || self.expected_sha256.is_some()
+            || self.system_prompt.is_some()
+            || self.system_prompt_sha256.is_some()
+            || self.base_fingerprint.is_some()
+            || self.tenant_id.is_some()
+            || self.require_manifest
+            || self.require_checksum
+            || self.require_system_prompt_sha256
+            || self.expected_base_fingerprint.is_some()
+            || self.expected_model_fingerprint.is_some()
+            || self.expected_tokenizer_fingerprint.is_some()
+            || self.expected_adapter_fingerprint.is_some()
+            || self.require_folded_rv
+            || self.require_unfolded_rv
+            || self.hmac_key_file.is_some()
+            || self.rope_base.is_some()
+            || self.rope_dim.is_some()
+            || self.rope_style.is_some()
+    }
+
+    fn has_per_page_option(&self) -> bool {
+        self.prefix_prompt.is_some()
+            || self.pos_offset.is_some()
+            || self.captured_origin.is_some()
+            || self.expected_crc32.is_some()
+            || self.expected_sha256.is_some()
+            || self.system_prompt.is_some()
+            || self.system_prompt_sha256.is_some()
+            || self.base_fingerprint.is_some()
+            || self.tenant_id.is_some()
+    }
+}
+
+fn build_mongrel_state(
+    m: &MongrelCliArgs,
+    gguf_path: Option<&Path>,
+) -> Result<Option<(MongrelConfig, Option<MongrelRequest>)>, CliError> {
+    if m.allowed_dirs.is_empty() {
+        if m.has_any_option() {
+            return Err(CliError::Runtime(
+                "mongrel_kv disabled: pass --enable-mongrel-kv-dir <dir> to enable".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    for dir in &m.allowed_dirs {
+        let meta = fs::symlink_metadata(dir).map_err(|e| {
+            CliError::Runtime(format!(
+                "invalid --enable-mongrel-kv-dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CliError::Runtime(format!(
+                "--enable-mongrel-kv-dir '{}' must be a real non-symlink directory",
+                dir.display()
+            )));
+        }
+    }
+
+    if m.require_folded_rv && m.require_unfolded_rv {
+        return Err(CliError::Usage(
+            "--mongrel-kv-require-folded-rv and --mongrel-kv-require-unfolded-rv conflict"
+                .to_string(),
+        ));
+    }
+
+    let env_hmac = std::env::var("MONGREL_KV_HMAC_KEY_HEX")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if m.hmac_key_file.is_some() && env_hmac.is_some() {
+        return Err(CliError::Runtime(
+            "cannot set both --mongrel-kv-hmac-key-file and MONGREL_KV_HMAC_KEY_HEX".to_string(),
+        ));
+    }
+    let hmac_key = if let Some(ref kf) = m.hmac_key_file {
+        Some(
+            read_hmac_key_file(kf, "--mongrel-kv-hmac-key-file")
+                .map_err(|e| CliError::Runtime(e.to_string()))?,
+        )
+    } else if let Some(ref hex) = env_hmac {
+        Some(
+            decode_hex(hex, "MONGREL_KV_HMAC_KEY_HEX")
+                .map_err(|e| CliError::Runtime(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let mut cfg = MongrelConfig {
+        allowed_dirs: m.allowed_dirs.clone(),
+        ..MongrelConfig::default()
+    };
+    cfg.policy.require_manifest = m.require_manifest;
+    cfg.policy.require_checksum = m.require_checksum;
+    cfg.policy.require_system_prompt_sha256 = m.require_system_prompt_sha256;
+    cfg.policy.manifest_hmac_key = hmac_key;
+    if m.require_folded_rv {
+        cfg.policy.expected_is_oscar_rv_folded = Some(true);
+    } else if m.require_unfolded_rv {
+        cfg.policy.expected_is_oscar_rv_folded = Some(false);
+    }
+
+    if let Some(ref raw_bfp) = m.expected_base_fingerprint {
+        let (vo, folded) =
+            parse_base_fingerprint_arg(raw_bfp).map_err(|e| CliError::Runtime(e.to_string()))?;
+        cfg.policy.expected_base_fingerprint = Some(vo);
+        if let Some(f) = folded {
+            if cfg
+                .policy
+                .expected_is_oscar_rv_folded
+                .is_some_and(|existing| existing != f)
+            {
+                return Err(CliError::Runtime(
+                    "expected_base_fingerprint file conflicts with --mongrel-kv-require-(un)folded-rv"
+                        .to_string(),
+                ));
+            }
+            cfg.policy.expected_is_oscar_rv_folded = Some(f);
+        }
+    }
+
+    for (val, label, dst) in [
+        (
+            &m.expected_model_fingerprint,
+            "--mongrel-kv-expected-model-fingerprint",
+            &mut cfg.policy.expected_model_fingerprint,
+        ),
+        (
+            &m.expected_tokenizer_fingerprint,
+            "--mongrel-kv-expected-tokenizer-fingerprint",
+            &mut cfg.policy.expected_tokenizer_fingerprint,
+        ),
+        (
+            &m.expected_adapter_fingerprint,
+            "--mongrel-kv-expected-adapter-fingerprint",
+            &mut cfg.policy.expected_adapter_fingerprint,
+        ),
+    ] {
+        if let Some(hex) = val {
+            parse_hex_32(hex, label).map_err(|e| CliError::Runtime(e.to_string()))?;
+            *dst = Some(hex.trim().to_ascii_lowercase());
+        }
+    }
+
+    if let Some(base) = m.rope_base {
+        if !base.is_finite() || base <= 1.0 {
+            return Err(CliError::Usage(format!(
+                "--mongrel-kv-rope-base must be finite and > 1.0, got {base}"
+            )));
+        }
+        cfg.rope_base = Some(base);
+    }
+    if let Some(dim) = m.rope_dim {
+        if dim == 0 || !dim.is_multiple_of(2) {
+            return Err(CliError::Usage(format!(
+                "--mongrel-kv-rope-dim must be positive and even, got {dim}"
+            )));
+        }
+        cfg.rope_dim = Some(dim);
+    }
+    if let Some(ref style) = m.rope_style {
+        cfg.rope_style = Some(parse_rope_style(style).map_err(|e| CliError::Usage(e.to_string()))?);
+    }
+
+    if let Some(gp) = gguf_path {
+        cfg.apply_model_dir_base_fingerprint(gp)
+            .map_err(|e| CliError::Runtime(e.to_string()))?;
+    }
+
+    let Some(ref page_path) = m.page_path else {
+        if m.has_per_page_option() {
+            return Err(CliError::Usage(
+                "per-page --mongrel-kv-* options require --mongrel-kv-page <path>".to_string(),
+            ));
+        }
+        return Ok(Some((cfg, None)));
+    };
+
+    if let Some(ref pfx) = m.prefix_prompt {
+        if pfx.is_empty() {
+            return Err(CliError::Usage(
+                "--mongrel-kv-prefix-prompt must not be empty".to_string(),
+            ));
+        }
+    }
+    let pos_offset = m.pos_offset.unwrap_or(0);
+    if pos_offset > 0 && m.prefix_prompt.is_none() {
+        return Err(CliError::Usage(
+            "--mongrel-kv-pos-offset > 0 requires --mongrel-kv-prefix-prompt".to_string(),
+        ));
+    }
+    if pos_offset == 0 && m.prefix_prompt.is_some() {
+        return Err(CliError::Usage(
+            "--mongrel-kv-prefix-prompt requires matching --mongrel-kv-pos-offset > 0".to_string(),
+        ));
+    }
+
+    let req = MongrelRequest {
+        page_path: page_path.clone(),
+        pos_offset,
+        captured_origin: m.captured_origin,
+        expected_crc32: m.expected_crc32,
+        expected_sha256: m.expected_sha256.clone(),
+        system_prompt: m.system_prompt.clone(),
+        system_prompt_sha256: m.system_prompt_sha256.clone(),
+        base_fingerprint: m.base_fingerprint.clone(),
+        tenant_id: m.tenant_id.clone(),
+        rope_base: cfg.rope_base,
+        rope_dim: cfg.rope_dim,
+        rope_style: cfg.rope_style,
+    };
+    Ok(Some((cfg, Some(req))))
+}
+
 fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
     let mut gguf: Option<PathBuf> = None;
     let mut device = String::from("cpu");
     let mut confirm_gpu = false;
+    let mut model_arch = String::from("qwen35-hybrid");
     let mut sched_raw = String::from("none");
     let mut backing_raw = String::from("k8v4");
     let mut cache_mode = String::from("ragged");
@@ -965,6 +1246,7 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
     let mut max_new_tokens: usize = 8;
     let mut block_size: usize = 8;
     let mut recent_window: usize = 16;
+    let mut mongrel = MongrelCliArgs::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -972,11 +1254,14 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
         match flag {
             "-h" | "--help" => {
                 return Ok(CliOutput {
-                    stdout: "USAGE: lux gguf-run [--gguf <path>] [--device cpu|cuda] [--confirm-gpu] \
+                    stdout:
+                        "USAGE: lux gguf-run [--gguf <path>] [--device cpu|cuda] [--confirm-gpu] \
+                             [--model-arch qwen35-hybrid|qwen25-dense] \
                              [--sched none|a|b|c3] [--backing-format k8v4|bf16|k8|k4|f32|none] \
                              [--cache-mode ragged|photon] [--prompt <str>] [--prompt-file <path>] \
-                             [--max-new-tokens N] [--block-size N] [--recent-window N]"
-                        .to_string(),
+                             [--max-new-tokens N] [--block-size N] [--recent-window N] \
+                             [--enable-mongrel-kv-dir <dir> --mongrel-kv-page <path> ...]"
+                            .to_string(),
                 });
             }
             "--gguf" => {
@@ -995,12 +1280,14 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
                 }
                 confirm_gpu = true;
             }
+            "--model-arch" => {
+                model_arch = take_opt_value(args, &mut i, "--model-arch", inline)?.to_string();
+            }
             "--sched" => {
                 sched_raw = take_opt_value(args, &mut i, "--sched", inline)?.to_string();
             }
             "--backing-format" => {
-                backing_raw =
-                    take_opt_value(args, &mut i, "--backing-format", inline)?.to_string();
+                backing_raw = take_opt_value(args, &mut i, "--backing-format", inline)?.to_string();
             }
             "--cache-mode" => {
                 cache_mode = take_opt_value(args, &mut i, "--cache-mode", inline)?.to_string();
@@ -1028,6 +1315,173 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
                 let raw = take_opt_value(args, &mut i, "--recent-window", inline)?;
                 recent_window = parse_usize_arg(raw, "--recent-window")?;
             }
+            "--enable-mongrel-kv-dir" => {
+                mongrel.allowed_dirs.push(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    "--enable-mongrel-kv-dir",
+                    inline,
+                )?));
+            }
+            "--mongrel-kv-page" => {
+                mongrel.page_path = Some(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    "--mongrel-kv-page",
+                    inline,
+                )?));
+            }
+            "--mongrel-kv-prefix-prompt" => {
+                mongrel.prefix_prompt = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-prefix-prompt", inline)?.to_string(),
+                );
+            }
+            "--mongrel-kv-pos-offset" => {
+                let raw = take_opt_value(args, &mut i, "--mongrel-kv-pos-offset", inline)?;
+                mongrel.pos_offset = Some(parse_u32_arg(raw, "--mongrel-kv-pos-offset")?);
+            }
+            "--mongrel-kv-captured-origin" => {
+                let raw = take_opt_value(args, &mut i, "--mongrel-kv-captured-origin", inline)?;
+                mongrel.captured_origin = Some(parse_u32_arg(raw, "--mongrel-kv-captured-origin")?);
+            }
+            "--mongrel-kv-expected-crc32" => {
+                let raw = take_opt_value(args, &mut i, "--mongrel-kv-expected-crc32", inline)?;
+                mongrel.expected_crc32 = Some(parse_u32_arg(raw, "--mongrel-kv-expected-crc32")?);
+            }
+            "--mongrel-kv-expected-sha256" => {
+                mongrel.expected_sha256 = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-expected-sha256", inline)?
+                        .to_string(),
+                );
+            }
+            "--mongrel-kv-system-prompt" => {
+                mongrel.system_prompt = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-system-prompt", inline)?.to_string(),
+                );
+            }
+            "--mongrel-kv-system-prompt-sha256" => {
+                mongrel.system_prompt_sha256 = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-system-prompt-sha256", inline)?
+                        .to_string(),
+                );
+            }
+            "--mongrel-kv-base-fingerprint" => {
+                mongrel.base_fingerprint = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-base-fingerprint", inline)?
+                        .to_string(),
+                );
+            }
+            "--mongrel-kv-tenant-id" => {
+                mongrel.tenant_id = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-tenant-id", inline)?.to_string(),
+                );
+            }
+            "--mongrel-kv-require-manifest" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-require-manifest does not accept a value".to_string(),
+                    ));
+                }
+                mongrel.require_manifest = true;
+            }
+            "--mongrel-kv-require-checksum" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-require-checksum does not accept a value".to_string(),
+                    ));
+                }
+                mongrel.require_checksum = true;
+            }
+            "--mongrel-kv-require-system-prompt-sha256" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-require-system-prompt-sha256 does not accept a value"
+                            .to_string(),
+                    ));
+                }
+                mongrel.require_system_prompt_sha256 = true;
+            }
+            "--mongrel-kv-expected-base-fingerprint" => {
+                mongrel.expected_base_fingerprint = Some(
+                    take_opt_value(
+                        args,
+                        &mut i,
+                        "--mongrel-kv-expected-base-fingerprint",
+                        inline,
+                    )?
+                    .to_string(),
+                );
+            }
+            "--mongrel-kv-expected-model-fingerprint" => {
+                mongrel.expected_model_fingerprint = Some(
+                    take_opt_value(
+                        args,
+                        &mut i,
+                        "--mongrel-kv-expected-model-fingerprint",
+                        inline,
+                    )?
+                    .to_string(),
+                );
+            }
+            "--mongrel-kv-expected-tokenizer-fingerprint" => {
+                mongrel.expected_tokenizer_fingerprint = Some(
+                    take_opt_value(
+                        args,
+                        &mut i,
+                        "--mongrel-kv-expected-tokenizer-fingerprint",
+                        inline,
+                    )?
+                    .to_string(),
+                );
+            }
+            "--mongrel-kv-expected-adapter-fingerprint" => {
+                mongrel.expected_adapter_fingerprint = Some(
+                    take_opt_value(
+                        args,
+                        &mut i,
+                        "--mongrel-kv-expected-adapter-fingerprint",
+                        inline,
+                    )?
+                    .to_string(),
+                );
+            }
+            "--mongrel-kv-require-folded-rv" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-require-folded-rv does not accept a value".to_string(),
+                    ));
+                }
+                mongrel.require_folded_rv = true;
+            }
+            "--mongrel-kv-require-unfolded-rv" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-require-unfolded-rv does not accept a value".to_string(),
+                    ));
+                }
+                mongrel.require_unfolded_rv = true;
+            }
+            "--mongrel-kv-hmac-key-file" => {
+                mongrel.hmac_key_file = Some(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    "--mongrel-kv-hmac-key-file",
+                    inline,
+                )?));
+            }
+            "--mongrel-kv-rope-base" => {
+                let raw = take_opt_value(args, &mut i, "--mongrel-kv-rope-base", inline)?;
+                mongrel.rope_base = Some(parse_f64_arg(raw, "--mongrel-kv-rope-base")?);
+            }
+            "--mongrel-kv-rope-dim" => {
+                let raw = take_opt_value(args, &mut i, "--mongrel-kv-rope-dim", inline)?;
+                mongrel.rope_dim = Some(parse_u32_arg(raw, "--mongrel-kv-rope-dim")?);
+            }
+            "--mongrel-kv-rope-style" => {
+                mongrel.rope_style = Some(
+                    take_opt_value(args, &mut i, "--mongrel-kv-rope-style", inline)?.to_string(),
+                );
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected argument for `lux gguf-run`: '{other}'"
@@ -1037,8 +1491,10 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
         i += 1;
     }
 
-    // Safety guard MUST execute before any model/GGUF loading.
+    // Safety guard MUST execute before any model/GGUF/MongrelKV loading.
     let dev = guard_device(&device, confirm_gpu)?;
+
+    let mongrel_state = build_mongrel_state(&mongrel, gguf.as_deref())?;
 
     let (sched, sched_name) = parse_sched_arg(&sched_raw)?;
     let backing_lower = backing_raw.trim().to_ascii_lowercase();
@@ -1054,7 +1510,10 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
 
     let prompt_text = if let Some(pf) = &prompt_file {
         fs::read_to_string(pf).map_err(|e| {
-            CliError::Runtime(format!("failed to read --prompt-file '{}': {e}", pf.display()))
+            CliError::Runtime(format!(
+                "failed to read --prompt-file '{}': {e}",
+                pf.display()
+            ))
         })?
     } else {
         prompt.unwrap_or_else(|| "Hello Lux v1.0".to_string())
@@ -1064,8 +1523,9 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
     }
 
     let gguf_meta = if let Some(gp) = &gguf {
-        let idx = read_sharded_gguf_index(Path::new(gp), true, false)
-            .map_err(|e| CliError::Runtime(format!("failed to open --gguf '{}': {e}", gp.display())))?;
+        let idx = read_sharded_gguf_index(Path::new(gp), true, false).map_err(|e| {
+            CliError::Runtime(format!("failed to open --gguf '{}': {e}", gp.display()))
+        })?;
         Some((
             idx.primary_path.display().to_string(),
             idx.primary_header.architecture().to_string(),
@@ -1076,12 +1536,22 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
         None
     };
 
-    // Deterministic pure-Rust CPU Transformer (Qwen3.5 Hybrid 3:1 GDN + FullAttn)
+    // Deterministic pure-Rust CPU Transformer
     let vocab_size = 256usize;
-    let head_dim = 8usize;
-    let weights = TransformerWeights::synthetic_qwen35_hybrid(
-        vocab_size, 4, 32, 64, 4, 2, head_dim, head_dim, 1337,
-    );
+    let weights = match model_arch.trim().to_ascii_lowercase().as_str() {
+        "qwen35-hybrid" | "qwen35" => {
+            TransformerWeights::synthetic_qwen35_hybrid(vocab_size, 4, 32, 64, 4, 2, 8, 8, 1337)
+        }
+        "qwen25-dense" | "qwen25" => {
+            TransformerWeights::synthetic_qwen25_dense(vocab_size, 24, 64, 128, 2, 2, 32, 1337)
+        }
+        other => {
+            return Err(CliError::Usage(format!(
+                "unsupported --model-arch '{other}'; expected 'qwen35-hybrid' or 'qwen25-dense'"
+            )));
+        }
+    };
+    let head_dim = weights.profile.head_dim;
     let model_name = weights.profile.name.clone();
     let kv_layers_u64: Vec<u64> = weights
         .profile
@@ -1145,73 +1615,126 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
     let prompt_ids = encode_prompt_bytes(&prompt_text, vocab_size);
     let runtime = LuxRuntime::new(weights, runtime_cfg);
     let t0 = Instant::now();
-    let res = runtime
-        .generate_greedy(&prompt_ids, max_new_tokens)
-        .map_err(|e| CliError::Runtime(format!("inference failed: {e}")))?;
+    let (res, mongrel_report): (_, Option<(HydrationReport, String)>) =
+        if let Some((cfg, Some(req))) = mongrel_state {
+            let verified = load_page(&req, &cfg).map_err(|e| CliError::Runtime(e.to_string()))?;
+            let page_sha256 = verified.page_sha256.clone();
+            let prefix_ids = match &mongrel.prefix_prompt {
+                Some(pfx) => encode_prompt_bytes(pfx, vocab_size),
+                None => Vec::new(),
+            };
+            let (gen_res, report) = runtime
+                .generate_greedy_with_prefilled_and_mongrel_kv(
+                    &prefix_ids,
+                    &prompt_ids,
+                    max_new_tokens,
+                    &verified,
+                )
+                .map_err(|e| CliError::Runtime(format!("mongrel_kv inference failed: {e}")))?;
+            (gen_res, Some((report, page_sha256)))
+        } else {
+            let gen_res = runtime
+                .generate_greedy(&prompt_ids, max_new_tokens)
+                .map_err(|e| CliError::Runtime(format!("inference failed: {e}")))?;
+            (gen_res, None)
+        };
     let elapsed_ms = round_f64(t0.elapsed().as_secs_f64() * 1000.0, 3);
 
-    let doc = Json::object([
-        ("version", Json::str(LUX_VERSION)),
-        ("device", Json::str(dev)),
-        ("model", Json::str(model_name)),
+    let mut fields: Vec<(String, Json)> = vec![
+        ("version".to_string(), Json::str(LUX_VERSION)),
+        ("device".to_string(), Json::str(dev)),
+        ("model".to_string(), Json::str(model_name)),
         (
-            "gguf",
+            "gguf".to_string(),
             match &gguf_meta {
                 Some((p, _, _, _)) => Json::str(p.clone()),
                 None => Json::Null,
             },
         ),
         (
-            "gguf_architecture",
+            "gguf_architecture".to_string(),
             match &gguf_meta {
                 Some((_, arch, _, _)) => Json::str(arch.clone()),
                 None => Json::Null,
             },
         ),
         (
-            "gguf_tensor_count",
+            "gguf_tensor_count".to_string(),
             match &gguf_meta {
                 Some((_, _, tc, _)) => Json::Uint(*tc),
                 None => Json::Null,
             },
         ),
         (
-            "gguf_shard_count",
+            "gguf_shard_count".to_string(),
             match &gguf_meta {
                 Some((_, _, _, sc)) => Json::Uint(*sc as u64),
                 None => Json::Null,
             },
         ),
-        ("cache_mode", Json::str(canonical_cache_mode)),
-        ("sched", Json::str(sched_name)),
+        ("cache_mode".to_string(), Json::str(canonical_cache_mode)),
+        ("sched".to_string(), Json::str(sched_name)),
         (
-            "sched_groups",
+            "sched_groups".to_string(),
             Json::array(
                 sched_groups
                     .into_iter()
                     .map(|(lid, g)| Json::array([Json::Uint(lid), Json::Uint(g)])),
             ),
         ),
-        ("backing_format", Json::str(backing_lower)),
-        ("prompt", Json::str(prompt_text)),
-        ("prompt_tokens", Json::Uint(res.prompt_len as u64)),
-        ("max_new_tokens", Json::Uint(max_new_tokens as u64)),
+        ("backing_format".to_string(), Json::str(backing_lower)),
+        ("prompt".to_string(), Json::str(prompt_text)),
         (
-            "generated_tokens",
+            "prompt_tokens".to_string(),
+            Json::Uint(res.prompt_len as u64),
+        ),
+        (
+            "max_new_tokens".to_string(),
+            Json::Uint(max_new_tokens as u64),
+        ),
+        (
+            "generated_tokens".to_string(),
             Json::Uint(res.generated_tokens.len() as u64),
         ),
         (
-            "generated_ids",
+            "generated_ids".to_string(),
             Json::array(
                 res.generated_tokens
                     .iter()
                     .map(|&t| Json::Uint(u64::from(t))),
             ),
         ),
-        ("forward_passes", Json::Uint(res.forward_passes as u64)),
-        ("prefill_chunks", Json::Uint(res.prefill_chunks as u64)),
-        ("elapsed_ms", Json::Float(elapsed_ms)),
-    ]);
+        (
+            "forward_passes".to_string(),
+            Json::Uint(res.forward_passes as u64),
+        ),
+        (
+            "prefill_chunks".to_string(),
+            Json::Uint(res.prefill_chunks as u64),
+        ),
+        ("elapsed_ms".to_string(), Json::Float(elapsed_ms)),
+    ];
+    if let Some((report, page_sha256)) = mongrel_report {
+        fields.push((
+            "mongrel_kv".to_string(),
+            Json::object([
+                ("format", Json::str(report.format.as_str())),
+                ("n_tokens", Json::Uint(u64::from(report.n_tokens))),
+                ("pos_offset", Json::Uint(u64::from(report.pos_offset))),
+                (
+                    "attn_layers",
+                    Json::array(report.attn_layers.iter().map(|&l| Json::Uint(l as u64))),
+                ),
+                (
+                    "deltanet_layers",
+                    Json::array(report.deltanet_layers.iter().map(|&l| Json::Uint(l as u64))),
+                ),
+                ("isolation_salt", Json::str(report.isolation_salt)),
+                ("page_sha256", Json::str(page_sha256)),
+            ]),
+        ));
+    }
+    let doc = Json::Object(fields);
 
     Ok(CliOutput {
         stdout: doc.to_pretty_string(),

@@ -18,6 +18,7 @@ use lux_verified_core::state_machine::MtpErr;
 pub mod deltanet;
 pub mod forward;
 pub mod gguf_codec;
+pub mod mongrelkv;
 pub mod mtp_drafter;
 pub mod profile;
 pub mod runtime;
@@ -41,6 +42,7 @@ pub enum ModelError {
         missing_indices: Vec<usize>,
     },
     ExistingSidecar(PathBuf),
+    MongrelKv(mongrelkv::MongrelError),
 }
 
 impl fmt::Debug for ModelError {
@@ -70,6 +72,12 @@ impl From<KvError> for ModelError {
 impl From<MtpErr> for ModelError {
     fn from(err: MtpErr) -> Self {
         Self::Mtp(err)
+    }
+}
+
+impl From<mongrelkv::MongrelError> for ModelError {
+    fn from(err: mongrelkv::MongrelError) -> Self {
+        Self::MongrelKv(err)
     }
 }
 
@@ -105,6 +113,7 @@ impl fmt::Display for ModelError {
                 "refusing to overwrite existing sidecar {} without force_fresh=true",
                 p.display()
             ),
+            Self::MongrelKv(e) => write!(f, "{e}"),
         }
     }
 }

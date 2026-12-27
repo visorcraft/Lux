@@ -294,7 +294,12 @@ impl PhotonSemigroupLayerCache {
     }
 
     /// Appends post-RoPE `[1, H_kv, L, D]` keys/values at `positions[L]`.
-    pub fn append(&mut self, k_rot: &[f32], v: &[f32], positions: &[u64]) -> Result<(), ModelError> {
+    pub fn append(
+        &mut self,
+        k_rot: &[f32],
+        v: &[f32],
+        positions: &[u64],
+    ) -> Result<(), ModelError> {
         let seq_len = positions.len();
         self.cache
             .append(k_rot, v, positions, 1, self.num_kv_heads, self.head_dim)?;
@@ -363,9 +368,37 @@ impl PhotonSemigroupLayerCache {
         Ok(())
     }
 
+    /// Resets this layer cache back to an empty state (used for atomic rollback at `pos0 == 0`).
+    pub fn reset_empty(&mut self) -> Result<(), ModelError> {
+        self.cache = PhotonSemigroupPagedKVCache::new(self.cfg.clone())?;
+        for h in 0..self.num_kv_heads {
+            self.hist_k[h].clear();
+            self.hist_v[h].clear();
+        }
+        self.hist_pos.clear();
+        Ok(())
+    }
+
     pub fn total_tokens(&self) -> usize {
         self.cache.total_tokens()
     }
+
+    /// Returns recorded post-RoPE `[H_kv][T * D]` K/V history and positions when `track_history`
+    /// is enabled.
+    pub fn history_kv(&self) -> Option<PhotonHistoryView<'_>> {
+        self.track_history.then_some(PhotonHistoryView {
+            k: &self.hist_k,
+            v: &self.hist_v,
+            positions: &self.hist_pos,
+        })
+    }
+}
+
+/// Borrowed post-RoPE `[H_kv][T * D]` K/V history and positions from a [`PhotonSemigroupLayerCache`].
+pub struct PhotonHistoryView<'a> {
+    pub k: &'a [Vec<f32>],
+    pub v: &'a [Vec<f32>],
+    pub positions: &'a [u64],
 }
 
 /// Per-layer full-attention KV cache backend.
@@ -381,6 +414,10 @@ pub struct ModelCache {
     pub spec: RoPESpec,
     pub omega: Vec<f64>,
     pub seq_len: usize,
+    /// Prefix length hydrated via MongrelKV (`0` for standard unhydrated caches).
+    pub mongrel_prefix_len: usize,
+    /// Cryptographic isolation salt (`mongrelkv:<sha256>`) when hydrated via MongrelKV.
+    pub mongrel_isolation_salt: Option<String>,
 }
 
 impl ModelCache {
@@ -447,7 +484,10 @@ impl ModelCache {
                     } else {
                         0
                     };
-                    deltanet.insert(lid, DeltaNetLayerState::new(dims, conv_dim, k_sz, ring_slots)?);
+                    deltanet.insert(
+                        lid,
+                        DeltaNetLayerState::new(dims, conv_dim, k_sz, ring_slots)?,
+                    );
                 }
             }
         }
@@ -458,7 +498,14 @@ impl ModelCache {
             spec,
             omega,
             seq_len: 0,
+            mongrel_prefix_len: 0,
+            mongrel_isolation_salt: None,
         })
+    }
+
+    /// Returns `true` if this cache has been hydrated with a MongrelKV page.
+    pub fn is_mongrel_hydrated(&self) -> bool {
+        self.mongrel_isolation_salt.is_some()
     }
 
     /// Rolls back `n_rejected` tokens across all Full-Attention caches and restores all
@@ -469,6 +516,14 @@ impl ModelCache {
         deltanet_ring_step: Option<usize>,
     ) -> Result<(), ModelError> {
         if n_rejected > 0 {
+            if self.is_mongrel_hydrated()
+                && self.seq_len.saturating_sub(n_rejected) < self.mongrel_prefix_len
+            {
+                return Err(crate::mongrelkv::MongrelError::Validation(
+                    "cannot roll back tokens into MongrelKV-hydrated prefix".into(),
+                )
+                .into());
+            }
             self.seq_len = self.seq_len.saturating_sub(n_rejected);
             for layer_cache in self.full_attn.values_mut() {
                 match layer_cache {
@@ -555,10 +610,9 @@ pub fn forward_transformer(
 
         let attn_out = match &layer.attn {
             LayerAttnWeights::Full(fa) => {
-                let layer_cache = cache
-                    .full_attn
-                    .get_mut(&lid)
-                    .ok_or_else(|| ModelError::InvalidConfig(format!("missing full-attn cache for layer {lid}")))?;
+                let layer_cache = cache.full_attn.get_mut(&lid).ok_or_else(|| {
+                    ModelError::InvalidConfig(format!("missing full-attn cache for layer {lid}"))
+                })?;
                 forward_full_attn(
                     &xn,
                     seq_len,
@@ -577,11 +631,18 @@ pub fn forward_transformer(
                 )?
             }
             LayerAttnWeights::DeltaNet(dn) => {
-                let dn_state = cache
-                    .deltanet
-                    .get_mut(&lid)
-                    .ok_or_else(|| ModelError::InvalidConfig(format!("missing deltanet state for layer {lid}")))?;
-                forward_deltanet_layer(&xn, seq_len, dn, dn_state, eps, zero_c, record_deltanet_ring)?
+                let dn_state = cache.deltanet.get_mut(&lid).ok_or_else(|| {
+                    ModelError::InvalidConfig(format!("missing deltanet state for layer {lid}"))
+                })?;
+                forward_deltanet_layer(
+                    &xn,
+                    seq_len,
+                    dn,
+                    dn_state,
+                    eps,
+                    zero_c,
+                    record_deltanet_ring,
+                )?
             }
         };
 
@@ -793,7 +854,8 @@ fn forward_deltanet_layer(
             qkv[base + 2 * q_dim..base + c_dim]
                 .copy_from_slice(&v[t * v_dim_total..(t + 1) * v_dim_total]);
         }
-        let conv_out = dn_state.apply_causal_conv1d_silu(&qkv, seq_len, conv_w, record_deltanet_ring)?;
+        let conv_out =
+            dn_state.apply_causal_conv1d_silu(&qkv, seq_len, conv_w, record_deltanet_ring)?;
         for t in 0..seq_len {
             let base = t * c_dim;
             q[t * q_dim..(t + 1) * q_dim].copy_from_slice(&conv_out[base..base + q_dim]);

@@ -8,3 +8,4 @@ publish = false
 lux-verified-core = { path = "../lux-verified-core" }
 lux-math = { path = "../lux-math" }
 lux-kv = { path = "../lux-kv" }
+mongrelkv = { workspace = true }
