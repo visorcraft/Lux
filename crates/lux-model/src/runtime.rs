@@ -234,6 +234,19 @@ impl LuxRuntime {
             ))
             .into());
         }
+        if self
+            .weights
+            .profile
+            .layer_types
+            .contains(&crate::profile::LayerKind::SlidingAttention)
+            && total_needed > self.weights.profile.sliding_window
+        {
+            return Err(MongrelError::Geometry(format!(
+                "total tokens ({total_needed}) exceed SWA sliding_window ({})",
+                self.weights.profile.sliding_window
+            ))
+            .into());
+        }
 
         let mut cache = self.new_cache(0, false)?;
         let mut prefill_chunks = 0usize;

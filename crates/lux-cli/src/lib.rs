@@ -1545,9 +1545,21 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
         "qwen25-dense" | "qwen25" => {
             TransformerWeights::synthetic_qwen25_dense(vocab_size, 24, 64, 128, 2, 2, 32, 1337)
         }
+        "sparse-global-swa" | "sparse-swa" => TransformerWeights::synthetic_sparse_global_swa(
+            vocab_size,
+            24,
+            64,
+            128,
+            2,
+            2,
+            32,
+            &[5, 11, 17, 23],
+            512,
+            1337,
+        ),
         other => {
             return Err(CliError::Usage(format!(
-                "unsupported --model-arch '{other}'; expected 'qwen35-hybrid' or 'qwen25-dense'"
+                "unsupported --model-arch '{other}'; expected 'qwen35-hybrid', 'qwen25-dense', or 'sparse-global-swa'"
             )));
         }
     };
@@ -1724,6 +1736,15 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
                 (
                     "attn_layers",
                     Json::array(report.attn_layers.iter().map(|&l| Json::Uint(l as u64))),
+                ),
+                (
+                    "skipped_swa_layers",
+                    Json::array(
+                        report
+                            .skipped_swa_layers
+                            .iter()
+                            .map(|&l| Json::Uint(l as u64)),
+                    ),
                 ),
                 (
                     "deltanet_layers",

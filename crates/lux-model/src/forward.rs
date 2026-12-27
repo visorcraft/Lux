@@ -1051,6 +1051,47 @@ impl TransformerWeights {
         }
     }
 
+    /// Builds a deterministic synthetic sparse global + SWA Transformer (e.g., global
+    /// full-attention at `{5, 11, 17, 23}` and `SlidingAttention` on all other layers) for
+    /// sparse global-only `MKKV` hydration verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthetic_sparse_global_swa(
+        vocab_size: usize,
+        num_layers: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        global_layers: &[usize],
+        sliding_window: usize,
+        seed: u64,
+    ) -> Self {
+        let mut weights = Self::synthetic_qwen25_dense(
+            vocab_size,
+            num_layers,
+            hidden_size,
+            intermediate_size,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            seed,
+        );
+        weights.profile.name = "synthetic-sparse-global-swa".into();
+        weights.profile.sliding_window = sliding_window;
+        weights.profile.layer_types = (0..num_layers)
+            .map(|lid| {
+                if global_layers.contains(&lid) {
+                    LayerKind::FullAttention
+                } else {
+                    LayerKind::SlidingAttention
+                }
+            })
+            .collect();
+        weights.profile.kv_source_layers = global_layers.to_vec();
+        weights
+    }
+
     /// Builds a deterministic miniature Qwen3.5 Hybrid (3:1 Gated DeltaNet + Gated FullAttn + QK-Norm
     /// + Partial RoPE + zero-centered RMSNorm) Transformer for CPU verification.
     #[allow(clippy::too_many_arguments)]

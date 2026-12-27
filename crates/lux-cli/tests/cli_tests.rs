@@ -607,8 +607,10 @@ fn cli_gguf_view_single_file_and_sidecar() {
 
 fn build_cli_mkkv_v2_blob(n_tokens: u32) -> Vec<u8> {
     let elems = (n_tokens as usize) * 2 * 32;
-    let layers = (0u16..24)
-        .map(|lid| {
+    let layers = MongrelKvScope::Fa5To23GlobalOnly
+        .layer_ids()
+        .iter()
+        .map(|&lid| {
             let q = if lid == 23 {
                 KvQuantKind::Int8Group32
             } else {
@@ -619,7 +621,7 @@ fn build_cli_mkkv_v2_blob(n_tokens: u32) -> Vec<u8> {
             MkkvLayer {
                 layer_id: lid,
                 head_dim: 32,
-                is_global: MongrelKvScope::is_global_layer(lid),
+                is_global: true,
                 quant: Some(q),
                 k_data: kd,
                 v_data: vd,
@@ -630,7 +632,7 @@ fn build_cli_mkkv_v2_blob(n_tokens: u32) -> Vec<u8> {
         .collect();
     encode_mkkv_v2_with_options(
         &MkkvPage {
-            scope: MongrelKvScope::Full0To23,
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
             quant: KvQuantKind::Int4Group32,
             group_size: 0,
             n_tokens,
@@ -876,19 +878,20 @@ fn cli_gguf_run_mongrelkv_mhsp_mkkv_and_security_guards() {
         );
     }
 
-    // 3. Real MKKV v2 CLI run on Qwen2.5 Dense with pos_offset=4 RoPE rebasing.
+    // 3. Real sparse global-only MKKV v2 (fa_5_11_17_23 l23q8_restq4) CLI run with pos_offset=4
+    //    RoPE rebasing and 20 untouched SWA layers.
     let mkkv_blob = build_cli_mkkv_v2_blob(4);
-    fs::write(pages_dir.join("dense.mkkv"), &mkkv_blob).unwrap();
+    fs::write(pages_dir.join("sparse.mkkv"), &mkkv_blob).unwrap();
     let out_mkkv = run_lux(&[
         "gguf-run",
         "--model-arch",
-        "qwen25-dense",
+        "sparse-global-swa",
         "--cache-mode",
         "photon",
         "--enable-mongrel-kv-dir",
         pages_dir.to_str().unwrap(),
         "--mongrel-kv-page",
-        "dense.mkkv",
+        "sparse.mkkv",
         "--mongrel-kv-pos-offset",
         "4",
         "--mongrel-kv-prefix-prompt",
@@ -907,11 +910,41 @@ fn cli_gguf_run_mongrelkv_mhsp_mkkv_and_security_guards() {
             .and_then(JsonValue::as_array)
             .unwrap()
             .len(),
-        24
+        4
+    );
+    assert_eq!(
+        mk2.get("skipped_swa_layers")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        20
     );
 
-    // 4. Negative security checks: wrong system prompt, orphan tenant, folded+unfolded conflict,
+    // 4. Negative security checks: omitted system prompt on system-prompt-bound manifest,
+    //    wrong system prompt, non-NeoX rope_style, orphan tenant, folded+unfolded conflict,
     //    HMAC file+env conflict, CUDA guard precedence, and POSIX 0644/symlink checks.
+    assert!(!run_lux(&[
+        "gguf-run",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-page",
+        "state.mhsp",
+    ])
+    .status
+    .success());
+    assert!(!run_lux(&[
+        "gguf-run",
+        "--model-arch",
+        "sparse-global-swa",
+        "--enable-mongrel-kv-dir",
+        pages_dir.to_str().unwrap(),
+        "--mongrel-kv-page",
+        "sparse.mkkv",
+        "--mongrel-kv-rope-style",
+        "norm",
+    ])
+    .status
+    .success());
     assert!(!run_lux(&[
         "gguf-run",
         "--enable-mongrel-kv-dir",
@@ -990,7 +1023,7 @@ fn cli_gguf_run_mongrelkv_mhsp_mkkv_and_security_guards() {
             "--enable-mongrel-kv-dir",
             sym_dir.to_str().unwrap(),
             "--mongrel-kv-page",
-            "dense.mkkv",
+            "sparse.mkkv",
         ])
         .status
         .success());

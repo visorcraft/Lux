@@ -196,6 +196,7 @@ pub struct HydrationReport {
     pub n_tokens: u32,
     pub pos_offset: u32,
     pub attn_layers: Vec<usize>,
+    pub skipped_swa_layers: Vec<usize>,
     pub deltanet_layers: Vec<usize>,
     pub isolation_salt: String,
 }
@@ -470,6 +471,17 @@ pub fn verify_bytes(
         (None, None) => None,
     };
 
+    if manifest
+        .as_ref()
+        .and_then(|m| m.system_prompt_sha256.as_ref())
+        .is_some()
+        && bound_sys.is_none()
+    {
+        return Err(MongrelError::Security(
+            "page manifest requires system_prompt_sha256 binding".into(),
+        ));
+    }
+
     let man_origin = manifest.as_ref().and_then(|m| m.captured_token_origin);
     if let (Some(r), Some(m)) = (req.captured_origin, man_origin) {
         if r != m {
@@ -657,6 +669,14 @@ pub fn check_page_compatibility(
             )));
         }
     }
+    if let Some(style) = page.rope_style {
+        if style != RopeStyle::NeoX {
+            return Err(MongrelError::Validation(format!(
+                "unsupported rope_style {:?}: Lux rotary kernels use RopeStyle::NeoX",
+                style
+            )));
+        }
+    }
 
     let end = page.end_pos()?;
     if end == 0 || end > profile.max_position_embeddings {
@@ -674,15 +694,13 @@ pub fn check_page_compatibility(
             profile.arch,
             ArchKind::Inkling2LoopMoE | ArchKind::Qwen38FlashNext | ArchKind::DeepSeekMLA
         )
-        || profile.layer_types.iter().any(|k| {
-            matches!(
-                k,
-                LayerKind::SlidingAttention | LayerKind::MlaSparse | LayerKind::QsaSparse
-            )
-        })
+        || profile
+            .layer_types
+            .iter()
+            .any(|k| matches!(k, LayerKind::MlaSparse | LayerKind::QsaSparse))
     {
         return Err(MongrelError::UnsupportedArchitecture(format!(
-            "model '{}' ({:?}) uses looped/MoE/SWA/MLA/QSA ops unsupported by Lux MongrelKV",
+            "model '{}' ({:?}) uses looped/MoE/MLA/QSA ops unsupported by Lux MongrelKV",
             profile.name, profile.arch
         )));
     }
@@ -704,14 +722,26 @@ fn check_mkkv_compat(
 ) -> Result<(), MongrelError> {
     let profile = &weights.profile;
     if profile.arch != ArchKind::Qwen25Dense
+        || profile.layer_types.len() != weights.layers.len()
         || weights
             .layers
             .iter()
             .any(|l| !matches!(l.attn, LayerAttnWeights::Full(_)))
     {
         return Err(MongrelError::UnsupportedArchitecture(
-            "MKKV requires a pure full-attention dense model (Qwen25Dense)".into(),
+            "MKKV requires an attention-only model (Qwen25Dense / sparse global+SWA)".into(),
         ));
+    }
+
+    let has_swa = profile.layer_types.contains(&LayerKind::SlidingAttention);
+    if has_swa {
+        let end = page.end_pos()?;
+        if profile.sliding_window == 0 || end > profile.sliding_window {
+            return Err(MongrelError::Geometry(format!(
+                "sparse MKKV end {end} exceeds SWA sliding_window {}",
+                profile.sliding_window
+            )));
+        }
     }
 
     let delta_pos = i128::from(page.pos_offset) - i128::from(page.captured_origin);
@@ -736,13 +766,30 @@ fn check_mkkv_compat(
         }
     }
 
+    let expected_globals: BTreeSet<usize> = profile
+        .layer_types
+        .iter()
+        .enumerate()
+        .filter_map(|(lid, &k)| (k == LayerKind::FullAttention).then_some(lid))
+        .collect();
     let mut seen = BTreeSet::new();
     for pl in &mkkv.layers {
         let lid = usize::from(pl.layer_id);
+        if !pl.is_global {
+            return Err(MongrelError::UnsupportedArchitecture(format!(
+                "MKKV local-SWA layer {lid} (is_global=false) is unsupported; only global full-attention layers may be hydrated"
+            )));
+        }
         if lid >= weights.layers.len() {
             return Err(MongrelError::Geometry(format!(
                 "MKKV layer {lid} out of range (model has {} layers)",
                 weights.layers.len()
+            )));
+        }
+        if !expected_globals.contains(&lid) {
+            return Err(MongrelError::Geometry(format!(
+                "MKKV layer {lid} targets non-global model layer {:?}",
+                profile.layer_types[lid]
             )));
         }
         if !seen.insert(lid) {
@@ -764,11 +811,11 @@ fn check_mkkv_compat(
         }
     }
 
-    if seen.len() != weights.layers.len() {
+    if seen != expected_globals {
         return Err(MongrelError::Geometry(format!(
-            "MKKV covers {} of {} full-attention layers (all global layers must be covered)",
+            "MKKV covers {} of {} global full-attention layers (all global layers must be covered)",
             seen.len(),
-            weights.layers.len()
+            expected_globals.len()
         )));
     }
     Ok(())
@@ -779,9 +826,11 @@ fn check_mhsp_compat(
     mhsp: &Qwen4StatePage,
 ) -> Result<(), MongrelError> {
     let profile = &weights.profile;
-    if profile.arch != ArchKind::Qwen35Hybrid {
+    if profile.arch != ArchKind::Qwen35Hybrid
+        || profile.layer_types.contains(&LayerKind::SlidingAttention)
+    {
         return Err(MongrelError::UnsupportedArchitecture(format!(
-            "MHSP requires Qwen35Hybrid model, got {:?}",
+            "MHSP requires Qwen35Hybrid model without SWA layers, got {:?}",
             profile.arch
         )));
     }
@@ -1086,6 +1135,7 @@ pub fn hydrate_cache(
     let mut staged_kv: Vec<(usize, StagedKv)> = Vec::new();
     let mut staged_dn: Vec<StagedDeltaNet> = Vec::new();
     let mut attn_layers = Vec::new();
+    let mut skipped_swa_layers = Vec::new();
     let mut deltanet_layers = Vec::new();
 
     match &page.payload {
@@ -1116,7 +1166,11 @@ pub fn hydrate_cache(
                 .collect();
 
             for (&lid, layer_cache) in &cache.full_attn {
-                let pl = by_id[&lid];
+                let Some(&pl) = by_id.get(&lid) else {
+                    // Sparse global-only MKKV leaves SWA layers strictly untouched (zero phantom slots).
+                    skipped_swa_layers.push(lid);
+                    continue;
+                };
                 let (mut k_lhd, v_lhd) =
                     dequantize_mkkv_layer_to_f32(pl, mkkv.quant, mkkv.n_tokens, mkkv.n_kv_heads)
                         .map_err(MongrelError::from)?;
@@ -1287,6 +1341,7 @@ pub fn hydrate_cache(
         n_tokens: page.n_tokens,
         pos_offset: page.pos_offset,
         attn_layers,
+        skipped_swa_layers,
         deltanet_layers,
         isolation_salt: page.isolation_salt.clone(),
     })
