@@ -1691,4 +1691,17 @@ fn extract_and_rehydrate_roundtrip_mkkv_fa_plus_22_and_mhsp_v2() {
         .unwrap();
     assert_eq!(rep_v2_h.n_tokens, doc.len() as u32);
     assert_eq!(gen_v2.generated_tokens.len(), 5);
+
+    // Out-of-vocab prefix token must be rejected during MHSP extraction (matching check_mhsp_compat).
+    let mut bad_doc = doc.clone();
+    bad_doc[0] = hybrid_w.profile.vocab_size as u32;
+    let err = extract_mhsp_page(
+        &hybrid_w,
+        &h_cache,
+        &bad_doc,
+        false,
+        HybridRecurrentQuant::Fp32,
+    )
+    .expect_err("out-of-vocab prefix token must fail MHSP extraction");
+    assert!(err.to_string().contains("vocab"), "unexpected error: {err}");
 }

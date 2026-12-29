@@ -1583,9 +1583,11 @@ pub fn extract_mhsp_page(
     rec_quant: HybridRecurrentQuant,
 ) -> Result<Vec<u8>, MongrelError> {
     let profile = &weights.profile;
-    if profile.arch != ArchKind::Qwen35Hybrid {
+    if profile.arch != ArchKind::Qwen35Hybrid
+        || profile.layer_types.contains(&LayerKind::SlidingAttention)
+    {
         return Err(MongrelError::UnsupportedArchitecture(format!(
-            "extract_mhsp_page requires Qwen35Hybrid, got {:?}",
+            "extract_mhsp_page requires Qwen35Hybrid without SWA layers, got {:?}",
             profile.arch
         )));
     }
@@ -1608,10 +1610,35 @@ pub fn extract_mhsp_page(
         .ok_or_else(|| {
             MongrelError::UnsupportedArchitecture("model has no DeltaNet layers for MHSP".into())
         })?;
+    for (lid, blk) in weights.layers.iter().enumerate() {
+        if let LayerAttnWeights::DeltaNet(dn) = &blk.attn {
+            if dn.conv_weight.is_none() {
+                return Err(MongrelError::Geometry(format!(
+                    "extract_mhsp_page layer {lid} missing DeltaNet conv_weight"
+                )));
+            }
+            if dn.num_k_heads != first_dn.num_k_heads
+                || dn.num_v_heads != first_dn.num_v_heads
+                || dn.k_head_dim != first_dn.k_head_dim
+                || dn.v_head_dim != first_dn.v_head_dim
+                || dn.conv_kernel_size != first_dn.conv_kernel_size
+            {
+                return Err(MongrelError::Geometry(format!(
+                    "extract_mhsp_page layer {lid} DeltaNet geometry disagrees with layer header"
+                )));
+            }
+        }
+    }
 
     let mut tok_hist = Vec::with_capacity(prefix_tokens.len());
     let mut tok_bytes = Vec::with_capacity(prefix_tokens.len() * 4);
     for &t in prefix_tokens {
+        if (t as usize) >= profile.vocab_size {
+            return Err(MongrelError::Validation(format!(
+                "prefix token id {t} out of vocab range [0, {})",
+                profile.vocab_size
+            )));
+        }
         let ti = i32::try_from(t)
             .map_err(|_| MongrelError::Validation("prefix token id overflows i32".into()))?;
         tok_hist.push(ti);
