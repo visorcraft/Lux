@@ -816,10 +816,12 @@ fn chsp_cross_family_fail_closed_and_atomic_rollback() {
         Err(MongrelError::Geometry(_))
     ));
 
-    // Local-SWA-tagged MKKV pages (is_global=false in Full0To23 and FaPlus22) MUST fail closed
-    // on both Qwen25Dense and sparse_global_swa at delta_pos == 0 AND delta_pos != 0!
-    for bad_scope in [MongrelKvScope::Full0To23, MongrelKvScope::FaPlus22] {
-        let local_blob = capture_mkkv_page(&dense, &doc, bad_scope, KvQuantKind::Bf16, false);
+    // Local-SWA-tagged MKKV pages (Full0To23 and FaPlus22):
+    // - MUST fail closed on pure-full-attention `dense` (at any pos_offset)
+    // - MUST fail closed on `sparse_swa` when delta_pos != 0 (pos_offset > 0)
+    // - MUST succeed on `sparse_swa` at delta_pos == 0 (canonical Bolt fa_plus_22 / full_0_23)
+    for local_scope in [MongrelKvScope::Full0To23, MongrelKvScope::FaPlus22] {
+        let local_blob = capture_mkkv_page(&dense, &doc, local_scope, KvQuantKind::Bf16, false);
         for pos_off in [0u32, 4u32] {
             let v_local = verify_bytes(
                 &local_blob,
@@ -838,10 +840,14 @@ fn chsp_cross_family_fail_closed_and_atomic_rollback() {
                 check_page_compatibility(&dense, &v_local),
                 Err(MongrelError::UnsupportedArchitecture(_))
             ));
-            assert!(matches!(
-                check_page_compatibility(&sparse_swa, &v_local),
-                Err(MongrelError::UnsupportedArchitecture(_))
-            ));
+            if pos_off == 0 {
+                check_page_compatibility(&sparse_swa, &v_local).unwrap();
+            } else {
+                assert!(matches!(
+                    check_page_compatibility(&sparse_swa, &v_local),
+                    Err(MongrelError::UnsupportedArchitecture(_))
+                ));
+            }
         }
     }
 
@@ -1566,4 +1572,123 @@ fn read_f32_le_file(path: &Path) -> Vec<f32> {
         i += 4;
     }
     out
+}
+
+#[test]
+fn extract_and_rehydrate_roundtrip_mkkv_fa_plus_22_and_mhsp_v2() {
+    use lux_model::mongrelkv::{extract_mhsp_page, extract_mkkv_page};
+
+    let cfg = MongrelConfig::default();
+    let policy = PageSecurityPolicy::default();
+
+    // 1. MKKV extract -> hydrate round-trip for BOTH fa_5_11_17_23 (mixed v2) and fa_plus_22!
+    let globals = [5usize, 11, 17, 23];
+    let sparse_w = TransformerWeights::synthetic_sparse_global_swa(
+        256, 24, 64, 128, 2, 2, 32, &globals, 512, 4242,
+    );
+    let doc: Vec<u32> = vec![10, 20, 30, 40];
+    let query: Vec<u32> = vec![70, 71, 72];
+    let rt = LuxRuntime::new(sparse_w.clone(), photon_cfg());
+    let mut live_cache = rt.new_cache(0, true).unwrap();
+    rt.prefill_from_offset(&doc, 0, &mut live_cache).unwrap();
+
+    // Extract mixed v2 fa_5_11_17_23 (l23=int8_g32, rest=int4_g32) and re-hydrate.
+    let v2_blob = extract_mkkv_page(
+        &sparse_w,
+        &live_cache,
+        MongrelKvScope::Fa5To23GlobalOnly,
+        KvQuantKind::Int4Group32,
+        true,
+    )
+    .unwrap();
+    let v2_verified = verify_bytes(
+        &v2_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (out_v2, rep_v2) = rt
+        .generate_greedy_with_mongrel_kv(&query, 4, &v2_verified)
+        .unwrap();
+    assert_eq!(rep_v2.attn_layers, vec![5, 11, 17, 23]);
+    assert_eq!(rep_v2.skipped_swa_layers.len(), 20);
+    assert_eq!(out_v2.generated_tokens.len(), 4);
+
+    // Extract fa_plus_22 (global + layer 22) and re-hydrate at pos_offset=0.
+    let p22_blob = extract_mkkv_page(
+        &sparse_w,
+        &live_cache,
+        MongrelKvScope::FaPlus22,
+        KvQuantKind::Int8Group32,
+        false,
+    )
+    .unwrap();
+    let p22_verified = verify_bytes(
+        &p22_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (out_p22, rep_p22) = rt
+        .generate_greedy_with_mongrel_kv(&query, 4, &p22_verified)
+        .unwrap();
+    assert_eq!(rep_p22.attn_layers, vec![5, 11, 17, 22, 23]);
+    assert_eq!(rep_p22.skipped_swa_layers.len(), 19);
+    assert!(!rep_p22.skipped_swa_layers.contains(&22));
+    assert_eq!(out_p22.generated_tokens.len(), 4);
+
+    // 2. MHSP v2 extract -> hydrate bit-exact / greedy parity round-trip on Qwen35Hybrid!
+    let hybrid_w = TransformerWeights::synthetic_qwen35_hybrid(256, 4, 64, 128, 2, 2, 32, 32, 777);
+    let rt_h = LuxRuntime::new(hybrid_w.clone(), photon_cfg());
+    let mut full_prompt = doc.clone();
+    full_prompt.extend_from_slice(&query);
+    let ref_gen = rt_h.generate_greedy(&full_prompt, 5).unwrap();
+
+    let mut h_cache = rt_h.new_cache(0, true).unwrap();
+    rt_h.prefill_from_offset(&doc, 0, &mut h_cache).unwrap();
+    let mhsp_v1 =
+        extract_mhsp_page(&hybrid_w, &h_cache, &doc, false, HybridRecurrentQuant::Fp32).unwrap();
+    let v_mhsp_v1 = verify_bytes(
+        &mhsp_v1,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (gen_v1, rep_v1) = rt_h
+        .generate_greedy_with_mongrel_kv(&query, 5, &v_mhsp_v1)
+        .unwrap();
+    assert_eq!(rep_v1.n_tokens, doc.len() as u32);
+    assert_eq!(gen_v1.generated_tokens, ref_gen.generated_tokens);
+
+    let mhsp_v2 = extract_mhsp_page(
+        &hybrid_w,
+        &h_cache,
+        &doc,
+        true,
+        HybridRecurrentQuant::Int8Group32,
+    )
+    .unwrap();
+    let v_mhsp_v2 = verify_bytes(
+        &mhsp_v2,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (gen_v2, rep_v2_h) = rt_h
+        .generate_greedy_with_mongrel_kv(&query, 5, &v_mhsp_v2)
+        .unwrap();
+    assert_eq!(rep_v2_h.n_tokens, doc.len() as u32);
+    assert_eq!(gen_v2.generated_tokens.len(), 5);
 }

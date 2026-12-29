@@ -21,9 +21,14 @@ use mongrelkv::security::{
 };
 use mongrelkv::{
     decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_to_f32,
-    CascadeStatePage, MemoryPageManifest, MkkvLayer, MkkvPage, PageFormat, PageSecurityPolicy,
-    PartialRopeDeltaTable, Qwen4StatePage, RopeStyle, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA,
+    encode_mkkv_v1_with_options, encode_mkkv_v2_with_options, quantize_f32_to_f16_bytes,
+    quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor, CascadeStatePage, HybridEnvelope,
+    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage,
+    MongrelKvScope, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4GdnState,
+    Qwen4Header, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, RopeStyle,
+    MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, MHSP_KV_TYPE_F16, MHSP_KV_TYPE_Q8_0,
+    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_KV,
 };
 
 use crate::forward::{FullAttnLayerCache, LayerAttnWeights, ModelCache, TransformerWeights};
@@ -772,30 +777,51 @@ fn check_mkkv_compat(
         .enumerate()
         .filter_map(|(lid, &k)| (k == LayerKind::FullAttention).then_some(lid))
         .collect();
-    let mut seen = BTreeSet::new();
+    let expected_swa: BTreeSet<usize> = profile
+        .layer_types
+        .iter()
+        .enumerate()
+        .filter_map(|(lid, &k)| (k == LayerKind::SlidingAttention).then_some(lid))
+        .collect();
+    let mut seen_globals = BTreeSet::new();
+    let mut seen_swa = BTreeSet::new();
     for pl in &mkkv.layers {
         let lid = usize::from(pl.layer_id);
-        if !pl.is_global {
-            return Err(MongrelError::UnsupportedArchitecture(format!(
-                "MKKV local-SWA layer {lid} (is_global=false) is unsupported; only global full-attention layers may be hydrated"
-            )));
-        }
         if lid >= weights.layers.len() {
             return Err(MongrelError::Geometry(format!(
                 "MKKV layer {lid} out of range (model has {} layers)",
                 weights.layers.len()
             )));
         }
-        if !expected_globals.contains(&lid) {
-            return Err(MongrelError::Geometry(format!(
-                "MKKV layer {lid} targets non-global model layer {:?}",
-                profile.layer_types[lid]
-            )));
-        }
-        if !seen.insert(lid) {
-            return Err(MongrelError::Geometry(format!(
-                "MKKV duplicate layer {lid}"
-            )));
+        if pl.is_global {
+            if !expected_globals.contains(&lid) {
+                return Err(MongrelError::Geometry(format!(
+                    "MKKV global layer {lid} targets non-global model layer {:?}",
+                    profile.layer_types[lid]
+                )));
+            }
+            if !seen_globals.insert(lid) {
+                return Err(MongrelError::Geometry(format!(
+                    "MKKV duplicate layer {lid}"
+                )));
+            }
+        } else {
+            if !expected_swa.contains(&lid) {
+                return Err(MongrelError::UnsupportedArchitecture(format!(
+                    "MKKV local-SWA layer {lid} disagrees with model layer kind {:?}",
+                    profile.layer_types[lid]
+                )));
+            }
+            if delta_pos != 0 {
+                return Err(MongrelError::UnsupportedArchitecture(format!(
+                    "MKKV local-SWA layer {lid} cannot be RoPE-rebased with non-zero delta_pos={delta_pos}"
+                )));
+            }
+            if !seen_swa.insert(lid) {
+                return Err(MongrelError::Geometry(format!(
+                    "MKKV duplicate layer {lid}"
+                )));
+            }
         }
         if usize::from(mkkv.n_kv_heads) != profile.num_key_value_heads {
             return Err(MongrelError::Geometry(format!(
@@ -811,11 +837,21 @@ fn check_mkkv_compat(
         }
     }
 
-    if seen != expected_globals {
+    if seen_globals != expected_globals {
         return Err(MongrelError::Geometry(format!(
             "MKKV covers {} of {} global full-attention layers (all global layers must be covered)",
-            seen.len(),
+            seen_globals.len(),
             expected_globals.len()
+        )));
+    }
+    if !seen_swa.is_empty()
+        && seen_swa.len() != expected_swa.len()
+        && mkkv.scope != MongrelKvScope::FaPlus22
+    {
+        return Err(MongrelError::UnsupportedArchitecture(format!(
+            "MKKV covers {} of {} SWA layers (must be 0%, 100%, or fa_plus_22)",
+            seen_swa.len(),
+            expected_swa.len()
         )));
     }
     Ok(())
@@ -970,11 +1006,17 @@ fn check_mhsp_compat(
         .iter()
         .filter(|l| matches!(l.attn, LayerAttnWeights::Full(_)))
         .count();
-    if covered_gdn.len() != expected_gdn || covered_full.len() != expected_full {
+    if covered_gdn.len() != expected_gdn
+        || covered_full.len() != expected_full
+        || covered_gdn.len() != mhsp.header.n_gdn as usize
+        || covered_full.len() != mhsp.header.n_qsa as usize
+    {
         return Err(MongrelError::Geometry(format!(
-            "MHSP covers ({} GDN, {} Full) != model ({expected_gdn} GDN, {expected_full} Full)",
+            "MHSP covers ({} GDN, {} Full) != model/header ({expected_gdn}/{} GDN, {expected_full}/{} Full)",
             covered_gdn.len(),
-            covered_full.len()
+            covered_full.len(),
+            mhsp.header.n_gdn,
+            mhsp.header.n_qsa,
         )));
     }
     Ok(())
@@ -1345,4 +1387,379 @@ pub fn hydrate_cache(
         deltanet_layers,
         isolation_salt: page.isolation_salt.clone(),
     })
+}
+
+/// Transposes Lux head-major `[H_kv][T * D]` history slices into canonical token-major `[T, H_kv, D]`.
+fn transpose_history_to_lhd(
+    hist: &[Vec<f32>],
+    seq_len: usize,
+    h_kv: usize,
+    head_dim: usize,
+) -> Result<Vec<f32>, MongrelError> {
+    if hist.len() != h_kv {
+        return Err(MongrelError::Geometry(format!(
+            "history head count {} != {h_kv}",
+            hist.len()
+        )));
+    }
+    let mut dst = vec![0.0f32; seq_len * h_kv * head_dim];
+    for (h, head_vals) in hist.iter().enumerate() {
+        if head_vals.len() != seq_len * head_dim {
+            return Err(MongrelError::Geometry(format!(
+                "history len for head {h} ({}) != seq_len * head_dim ({})",
+                head_vals.len(),
+                seq_len * head_dim
+            )));
+        }
+        for t in 0..seq_len {
+            let s = t * head_dim;
+            let d = (t * h_kv + h) * head_dim;
+            dst[d..d + head_dim].copy_from_slice(&head_vals[s..s + head_dim]);
+        }
+    }
+    Ok(dst)
+}
+
+/// Transposes Lux DeltaNet state `[NV, DK, DV]` into canonical MHSP wire layout `[NV, DV, DK]`.
+pub fn transpose_gdn_lux_to_wire(
+    lux: &[f32],
+    nv: usize,
+    dv: usize,
+    dk: usize,
+) -> Result<Vec<f32>, MongrelError> {
+    let expect = nv * dv * dk;
+    if lux.len() != expect {
+        return Err(MongrelError::Geometry(format!(
+            "Lux DeltaNet state len {} != {expect}",
+            lux.len()
+        )));
+    }
+    check_finite(lux, "Lux DeltaNet state")?;
+    let mut out = vec![0.0f32; expect];
+    for h in 0..nv {
+        let base = h * dv * dk;
+        for iv in 0..dv {
+            for ik in 0..dk {
+                out[base + iv * dk + ik] = lux[base + ik * dv + iv];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Converts Lux DeltaNet channel-major `conv_state` `[conv_dim, conv_kernel_size]` (active history
+/// in `st[c, 1..conv_kernel_size]`) back to canonical MHSP tap-major `[dconv - 1, conv_dim]`.
+pub fn convert_conv_lux_to_wire(
+    lux: &[f32],
+    conv_dim: usize,
+    conv_kernel_size: usize,
+) -> Result<Vec<f32>, MongrelError> {
+    if conv_kernel_size == 0 {
+        return Err(MongrelError::Geometry(
+            "DeltaNet conv_kernel_size must be >= 1".into(),
+        ));
+    }
+    let hist = conv_kernel_size - 1;
+    let expect = conv_dim * conv_kernel_size;
+    if lux.len() != expect {
+        return Err(MongrelError::Geometry(format!(
+            "Lux conv_state len {} != {expect}",
+            lux.len()
+        )));
+    }
+    check_finite(lux, "Lux conv_state")?;
+    let mut out = vec![0.0f32; hist * conv_dim];
+    for tap in 0..hist {
+        for c in 0..conv_dim {
+            out[tap * conv_dim + c] = lux[c * conv_kernel_size + (1 + tap)];
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts a canonical `MKKV` v1 or v2 binary page directly from a live `PhotonSemigroup`
+/// `ModelCache` (with `track_history = true`), delegating encoding 100% to `mongrelkv`.
+pub fn extract_mkkv_page(
+    weights: &TransformerWeights,
+    cache: &ModelCache,
+    scope: MongrelKvScope,
+    quant: KvQuantKind,
+    mixed_v2_l23q8: bool,
+) -> Result<Vec<u8>, MongrelError> {
+    let profile = &weights.profile;
+    let n_tokens = u32::try_from(cache.seq_len)
+        .map_err(|_| MongrelError::Validation("seq_len overflows u32".into()))?;
+    if n_tokens == 0 {
+        return Err(MongrelError::Validation(
+            "cannot extract MKKV from empty cache (seq_len == 0)".into(),
+        ));
+    }
+    let h_kv = u16::try_from(profile.num_key_value_heads)
+        .map_err(|_| MongrelError::Geometry("num_key_value_heads overflows u16".into()))?;
+    let hd = u16::try_from(profile.head_dim)
+        .map_err(|_| MongrelError::Geometry("head_dim overflows u16".into()))?;
+
+    let mut layers = Vec::with_capacity(scope.layer_ids().len());
+    for &lid in scope.layer_ids() {
+        let lid_usize = usize::from(lid);
+        let Some(lc) = cache.full_attn.get(&lid_usize) else {
+            return Err(MongrelError::Geometry(format!(
+                "cache missing FullAttn layer {lid} required by scope {}",
+                scope.as_str()
+            )));
+        };
+        let FullAttnLayerCache::PhotonSemigroup(ps) = lc else {
+            return Err(MongrelError::UnsupportedArchitecture(
+                "extract_mkkv_page requires PhotonSemigroup cache with track_history=true".into(),
+            ));
+        };
+        let Some(hist) = ps.history_kv() else {
+            return Err(MongrelError::Validation(
+                "extract_mkkv_page requires track_history=true on PhotonSemigroup cache".into(),
+            ));
+        };
+        let k_lhd = transpose_history_to_lhd(
+            hist.k,
+            cache.seq_len,
+            profile.num_key_value_heads,
+            profile.head_dim,
+        )?;
+        let v_lhd = transpose_history_to_lhd(
+            hist.v,
+            cache.seq_len,
+            profile.num_key_value_heads,
+            profile.head_dim,
+        )?;
+        let is_global = MongrelKvScope::is_global_layer(lid);
+        let layer_quant = if mixed_v2_l23q8 {
+            if lid == 23 {
+                KvQuantKind::Int8Group32
+            } else {
+                quant
+            }
+        } else {
+            quant
+        };
+        let (k_data, k_scales_f16) = quantize_mkkv_tensor(&k_lhd, layer_quant)?;
+        let (v_data, v_scales_f16) = quantize_mkkv_tensor(&v_lhd, layer_quant)?;
+        layers.push(MkkvLayer {
+            layer_id: lid,
+            head_dim: hd,
+            is_global,
+            quant: mixed_v2_l23q8.then_some(layer_quant),
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        });
+    }
+    let page = MkkvPage {
+        scope,
+        quant,
+        group_size: if mixed_v2_l23q8 {
+            0
+        } else {
+            quant.group_size()
+        },
+        n_tokens,
+        n_kv_heads: h_kv,
+        is_mixed_v2: mixed_v2_l23q8,
+        layers,
+    };
+    if mixed_v2_l23q8 {
+        encode_mkkv_v2_with_options(&page, false).map_err(MongrelError::from)
+    } else {
+        encode_mkkv_v1_with_options(&page, false).map_err(MongrelError::from)
+    }
+}
+
+/// Extracts a canonical `MHSP` v1 or v2 binary page from a live `Qwen35Hybrid` `ModelCache`
+/// (with `PhotonSemigroup` `track_history = true`), delegating encoding 100% to `mongrelkv`.
+pub fn extract_mhsp_page(
+    weights: &TransformerWeights,
+    cache: &ModelCache,
+    prefix_tokens: &[u32],
+    kv_q8: bool,
+    rec_quant: HybridRecurrentQuant,
+) -> Result<Vec<u8>, MongrelError> {
+    let profile = &weights.profile;
+    if profile.arch != ArchKind::Qwen35Hybrid {
+        return Err(MongrelError::UnsupportedArchitecture(format!(
+            "extract_mhsp_page requires Qwen35Hybrid, got {:?}",
+            profile.arch
+        )));
+    }
+    if cache.seq_len == 0 || prefix_tokens.len() != cache.seq_len {
+        return Err(MongrelError::Validation(format!(
+            "extract_mhsp_page requires non-empty prefix_tokens ({}) matching cache.seq_len ({})",
+            prefix_tokens.len(),
+            cache.seq_len
+        )));
+    }
+    let n_pos = u32::try_from(cache.seq_len)
+        .map_err(|_| MongrelError::Validation("seq_len overflows u32".into()))?;
+    let first_dn = weights
+        .layers
+        .iter()
+        .find_map(|l| match &l.attn {
+            LayerAttnWeights::DeltaNet(dn) => Some(dn.as_ref()),
+            LayerAttnWeights::Full(_) => None,
+        })
+        .ok_or_else(|| {
+            MongrelError::UnsupportedArchitecture("model has no DeltaNet layers for MHSP".into())
+        })?;
+
+    let mut tok_hist = Vec::with_capacity(prefix_tokens.len());
+    let mut tok_bytes = Vec::with_capacity(prefix_tokens.len() * 4);
+    for &t in prefix_tokens {
+        let ti = i32::try_from(t)
+            .map_err(|_| MongrelError::Validation("prefix token id overflows i32".into()))?;
+        tok_hist.push(ti);
+        tok_bytes.extend_from_slice(&ti.to_le_bytes());
+    }
+    let prefix_sha_hex = sha256_hex(&tok_bytes);
+    let prefix_sha = parse_hex_32(&prefix_sha_hex, "prefix_token_sha256")?;
+
+    let mut n_qsa = 0u32;
+    let mut n_gdn = 0u32;
+    let mut layer_entries = Vec::with_capacity(weights.layers.len());
+    for (lid, blk) in weights.layers.iter().enumerate() {
+        let lid_u16 = u16::try_from(lid)
+            .map_err(|_| MongrelError::Geometry("layer_id overflows u16".into()))?;
+        match &blk.attn {
+            LayerAttnWeights::DeltaNet(_) => {
+                let dn = cache.deltanet.get(&lid).ok_or_else(|| {
+                    MongrelError::Geometry(format!("missing DeltaNet state for layer {lid}"))
+                })?;
+                let conv_wire =
+                    convert_conv_lux_to_wire(&dn.conv_state, dn.conv_dim, dn.conv_kernel_size)?;
+                let state_wire = transpose_gdn_lux_to_wire(
+                    &dn.recurrent_state,
+                    dn.dims.num_v_heads,
+                    dn.dims.v_head_dim,
+                    dn.dims.k_head_dim,
+                )?;
+                layer_entries.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid_u16,
+                        layer_type: MHSP_LAYER_TYPE_GDN,
+                        presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                        reserved: 0,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                    },
+                    k_bytes: None,
+                    v_bytes: None,
+                    indexer: None,
+                    gdn: Some(Qwen4GdnState {
+                        conv_state: Some(conv_wire),
+                        state: Some(state_wire),
+                    }),
+                });
+                n_gdn += 1;
+            }
+            LayerAttnWeights::Full(_) => {
+                let lc = cache.full_attn.get(&lid).ok_or_else(|| {
+                    MongrelError::Geometry(format!("missing FullAttn cache for layer {lid}"))
+                })?;
+                let FullAttnLayerCache::PhotonSemigroup(ps) = lc else {
+                    return Err(MongrelError::UnsupportedArchitecture(
+                        "extract_mhsp_page requires PhotonSemigroup cache with track_history=true"
+                            .into(),
+                    ));
+                };
+                let Some(hist) = ps.history_kv() else {
+                    return Err(MongrelError::Validation(
+                        "extract_mhsp_page requires track_history=true on PhotonSemigroup cache"
+                            .into(),
+                    ));
+                };
+                let k_lhd = transpose_history_to_lhd(
+                    hist.k,
+                    cache.seq_len,
+                    profile.num_key_value_heads,
+                    profile.head_dim,
+                )?;
+                let v_lhd = transpose_history_to_lhd(
+                    hist.v,
+                    cache.seq_len,
+                    profile.num_key_value_heads,
+                    profile.head_dim,
+                )?;
+                let (k_bytes, v_bytes) = if kv_q8 {
+                    (
+                        quantize_f32_to_q8_0_bytes(&k_lhd, "MHSP K")?,
+                        quantize_f32_to_q8_0_bytes(&v_lhd, "MHSP V")?,
+                    )
+                } else {
+                    (
+                        quantize_f32_to_f16_bytes(&k_lhd, "MHSP K")?,
+                        quantize_f32_to_f16_bytes(&v_lhd, "MHSP V")?,
+                    )
+                };
+                layer_entries.push(Qwen4LayerState {
+                    row: Qwen4LayerRow {
+                        layer_id: lid_u16,
+                        layer_type: MHSP_LAYER_TYPE_QSA,
+                        presence: MHSP_PRESENCE_KV,
+                        reserved: 0,
+                        pool_stride: 1,
+                        n_pool: n_pos,
+                    },
+                    k_bytes: Some(k_bytes),
+                    v_bytes: Some(v_bytes),
+                    indexer: None,
+                    gdn: None,
+                });
+                n_qsa += 1;
+            }
+        }
+    }
+
+    let kv_type = Qwen4KvType::from_u8(if kv_q8 {
+        MHSP_KV_TYPE_Q8_0
+    } else {
+        MHSP_KV_TYPE_F16
+    })?;
+    let page = Qwen4StatePage {
+        envelope: HybridEnvelope::new_with_quant(
+            HybridFamily::Qwen4,
+            n_pos,
+            profile.max_position_embeddings as u32,
+            [0u8; 32],
+            [0u8; 32],
+            [0u8; 32],
+            prefix_sha,
+            rec_quant,
+        ),
+        header: Qwen4Header {
+            hidden: profile.hidden_size as u32,
+            n_layers: weights.layers.len() as u32,
+            n_qsa,
+            n_gdn,
+            n_kv_heads: profile.num_key_value_heads as u32,
+            head_dim: profile.head_dim as u32,
+            idx_hd: 0,
+            idx_kpool: 0,
+            ple_index: 0,
+            hc: 1,
+            gdn_nk: first_dn.num_k_heads as u32,
+            gdn_nv: first_dn.num_v_heads as u32,
+            gdn_dk: first_dn.k_head_dim as u32,
+            gdn_dv: first_dn.v_head_dim as u32,
+            gdn_dconv: first_dn.conv_kernel_size as u32,
+            ple_conv_k: 1,
+            ple_ngram: 1,
+            vocab: profile.vocab_size as u32,
+            kv_type,
+            has_mtp: 0,
+            enable_thinking: 0,
+            reserved: 0,
+        },
+        tok_hist,
+        ple_conv: Vec::new(),
+        layers: layer_entries,
+        last_h_nextn: vec![0.0f32; profile.hidden_size],
+    };
+    page.encode().map_err(MongrelError::from)
 }
