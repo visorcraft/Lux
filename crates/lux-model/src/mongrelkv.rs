@@ -430,6 +430,18 @@ pub fn verify_bytes(
     cfg: &MongrelConfig,
     policy: &PageSecurityPolicy,
 ) -> Result<VerifiedMongrelPage, MongrelError> {
+    let mut effective_policy = policy.clone();
+    if manifest.is_some() && effective_policy.current_unix_ts.is_none() {
+        let now_u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| MongrelError::Security(format!("system clock precedes UNIX_EPOCH: {e}")))?
+            .as_secs();
+        let now_i64 = i64::try_from(now_u64)
+            .map_err(|_| MongrelError::Security("system clock timestamp overflows i64".into()))?;
+        effective_policy.current_unix_ts = Some(now_i64);
+    }
+    let policy = &effective_policy;
+
     let format = PageFormat::detect(blob)?;
     let page_sha256 = sha256_hex(blob);
 
@@ -1531,6 +1543,18 @@ pub fn extract_mkkv_page(
             profile.head_dim,
         )?;
         let is_global = MongrelKvScope::is_global_layer(lid);
+        if let Some(&kind) = profile.layer_types.get(lid_usize) {
+            let expected_kind = if is_global {
+                LayerKind::FullAttention
+            } else {
+                LayerKind::SlidingAttention
+            };
+            if kind != expected_kind {
+                return Err(MongrelError::Geometry(format!(
+                    "extract_mkkv_page layer {lid} model kind {kind:?} disagrees with MKKV scope is_global={is_global}"
+                )));
+            }
+        }
         let layer_quant = if mixed_v2_l23q8 {
             if lid == 23 {
                 KvQuantKind::Int8Group32

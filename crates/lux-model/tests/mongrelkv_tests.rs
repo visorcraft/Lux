@@ -1704,4 +1704,102 @@ fn extract_and_rehydrate_roundtrip_mkkv_fa_plus_22_and_mhsp_v2() {
     )
     .expect_err("out-of-vocab prefix token must fail MHSP extraction");
     assert!(err.to_string().contains("vocab"), "unexpected error: {err}");
+
+    // 3. Full0To23 extract -> hydrate round-trip on Bolt sparse+SWA, and fail-closed on mismatched dense layer_types.
+    let full_blob = extract_mkkv_page(
+        &sparse_w,
+        &live_cache,
+        MongrelKvScope::Full0To23,
+        KvQuantKind::Int8Group32,
+        false,
+    )
+    .unwrap();
+    let full_verified = verify_bytes(
+        &full_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (full_out, full_rep) = rt
+        .generate_greedy_with_mongrel_kv(&query, 3, &full_verified)
+        .unwrap();
+    assert_eq!(full_rep.attn_layers.len(), 24);
+    assert!(full_rep.skipped_swa_layers.is_empty());
+    assert_eq!(full_out.generated_tokens.len(), 3);
+
+    let dense_w = TransformerWeights::synthetic_qwen25_dense(256, 24, 64, 128, 2, 2, 32, 9191);
+    let rt_d = LuxRuntime::new(dense_w.clone(), photon_cfg());
+    let mut d_cache = rt_d.new_cache(0, true).unwrap();
+    rt_d.prefill_from_offset(&doc, 0, &mut d_cache).unwrap();
+    let dense_err = extract_mkkv_page(
+        &dense_w,
+        &d_cache,
+        MongrelKvScope::Full0To23,
+        KvQuantKind::Int8Group32,
+        false,
+    )
+    .expect_err(
+        "extract_mkkv_page must fail closed when model layer_types disagree with MKKV is_global",
+    );
+    assert!(
+        matches!(dense_err, MongrelError::Geometry(_)),
+        "unexpected err: {dense_err}"
+    );
+
+    // 4. Manifest valid_from_ts / valid_to_ts window is enforced by default whenever a manifest is present.
+    let expired = MemoryPageManifest {
+        valid_from_ts: 1,
+        valid_to_ts: 2,
+        ..MemoryPageManifest::default()
+    };
+    let err_exp = verify_bytes(
+        &v2_blob,
+        Some(expired),
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .expect_err("expired manifest must fail closed by default");
+    assert!(
+        matches!(err_exp, MongrelError::Security(_)),
+        "unexpected err: {err_exp}"
+    );
+
+    let future = MemoryPageManifest {
+        valid_from_ts: i64::MAX - 10,
+        valid_to_ts: 0,
+        ..MemoryPageManifest::default()
+    };
+    let err_fut = verify_bytes(
+        &v2_blob,
+        Some(future),
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .expect_err("not-yet-valid manifest must fail closed by default");
+    assert!(
+        matches!(err_fut, MongrelError::Security(_)),
+        "unexpected err: {err_fut}"
+    );
+
+    let unbounded = MemoryPageManifest {
+        valid_from_ts: 1,
+        valid_to_ts: 0,
+        ..MemoryPageManifest::default()
+    };
+    verify_bytes(
+        &v2_blob,
+        Some(unbounded),
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .expect("valid_to_ts == 0 remains unbounded");
 }
