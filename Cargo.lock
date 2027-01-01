@@ -175,8 +175,8 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mongrelkv"
-version = "1.0.0"
-source = "git+https://github.com/visorcraft/MongrelKV?tag=v1.0.0#32055651dee1cbd1549d876656e5ef5a449c1d42"
+version = "1.2.0"
+source = "git+https://github.com/visorcraft/MongrelKV?tag=v1.2.0#7b406847234f93104e4c84b1ce19ec826cf6276f"
 dependencies = [
  "crc32fast",
  "libc",

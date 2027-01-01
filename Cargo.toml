@@ -16,4 +16,4 @@ members = [
 edition = "2021"
 
 [workspace.dependencies]
-mongrelkv = { git = "https://github.com/visorcraft/MongrelKV", tag = "v1.0.0" }
+mongrelkv = { git = "https://github.com/visorcraft/MongrelKV", tag = "v1.2.0" }

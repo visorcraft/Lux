@@ -16,15 +16,17 @@ use lux_model::mongrelkv::codec::security::{
     BASE_FINGERPRINT_SCHEMA_V2,
 };
 use lux_model::mongrelkv::codec::{
-    decode_mkkv, dequantize_mkkv_layer_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_options,
+    decode_mkkv, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32,
+    dequantize_mkkv_layer_with_scope_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_options,
     encode_mkkv_v2_with_options, quantize_f32_to_f16_bytes, quantize_f32_to_q8_0_bytes,
-    quantize_mkkv_tensor, CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer,
-    CascadeStatePage, HybridEnvelope, HybridFamily, HybridRecurrentQuant, KvQuantKind, MkkvLayer,
-    MkkvPage, MongrelKvScope, PageFormat, PartialRopeDeltaTable, Qwen4GdnState, Qwen4Header,
-    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, RopeStyle,
-    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, CHSP_KV_TYPE_F16, MHSP_KV_TYPE_F16, MHSP_KV_TYPE_Q8_0,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
-    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    quantize_mkkv_layer_kv, quantize_mkkv_tensor, CascadeAttnLayer, CascadeHeader, CascadeKvType,
+    CascadeMambaLayer, CascadeStatePage, HybridEnvelope, HybridFamily, HybridRecurrentQuant,
+    KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PartialRopeDeltaTable,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, CHSP_KV_TYPE_F16,
+    MHSP_KV_TYPE_F16, MHSP_KV_TYPE_Q8_0, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP,
+    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
+    MHSP_PRESENCE_KV,
 };
 use lux_model::mongrelkv::{
     check_page_compatibility, escape_cache_salt, hydrate_cache, load_page, read_hmac_key_file,
@@ -1293,54 +1295,248 @@ fn security_hardening_and_official_conformance_vectors() {
         Err(MongrelError::Security(_))
     ));
 
-    // 7. Dynamic official MongrelKV conformance/vectors.json (sibling repo when present).
-    let conf_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance");
+    // 7. Dynamic official MongrelKV conformance/vectors.json (MONGRELKV_CONFORMANCE_DIR or sibling).
+    let conf_dir = std::env::var_os("MONGRELKV_CONFORMANCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mongrelkv/conformance")
+        });
     if !conf_dir.join("vectors.json").is_file() {
+        if std::env::var_os("MONGRELKV_CONFORMANCE_DIR").is_some()
+            || std::env::var("MONGRELKV_REQUIRE_CONFORMANCE").as_deref() == Ok("1")
+        {
+            panic!(
+                "required MongrelKV conformance fixtures missing at {}",
+                conf_dir.display()
+            );
+        }
         return;
     }
     let root: serde_json::Value =
         serde_json::from_slice(&fs::read(conf_dir.join("vectors.json")).unwrap()).unwrap();
 
+    let f32_slices_sha256 = |slices: &[&[f32]]| -> String {
+        let mut raw = Vec::new();
+        for sl in slices {
+            for &x in *sl {
+                raw.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        sha256_hex(&raw)
+    };
+
     let pos = root["positive"].as_array().unwrap();
-    assert_eq!(pos.len(), 11);
+    assert_eq!(pos.len(), 15, "expected 15 v1.2.0 positive vectors");
     for v in pos {
+        let id = v["id"].as_str().unwrap();
         let bytes = fs::read(conf_dir.join(v["path"].as_str().unwrap())).unwrap();
-        assert_eq!(sha256_hex(&bytes), v["sha256"].as_str().unwrap());
-        assert_eq!(crc32_ieee(&bytes), v["crc32"].as_u64().unwrap() as u32);
+        assert_eq!(sha256_hex(&bytes), v["sha256"].as_str().unwrap(), "{id}");
+        assert_eq!(
+            crc32_ieee(&bytes),
+            v["crc32"].as_u64().unwrap() as u32,
+            "{id}"
+        );
         match v["format"].as_str().unwrap() {
             "MKKV" => {
-                let p = decode_mkkv(&bytes).unwrap();
-                assert_eq!(p.n_tokens, v["n_tokens"].as_u64().unwrap() as u32);
-                for l in &p.layers {
-                    let (k, val) =
-                        dequantize_mkkv_layer_to_f32(l, p.quant, p.n_tokens, p.n_kv_heads).unwrap();
-                    assert!(k.iter().chain(&val).all(|x| x.is_finite()));
+                let strict_bolt = v
+                    .get("strict_bolt_geometry")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                let p = decode_mkkv_with_options(&bytes, strict_bolt)
+                    .unwrap_or_else(|e| panic!("decode {id}: {e}"));
+                assert_eq!(p.n_tokens, v["n_tokens"].as_u64().unwrap() as u32, "{id}");
+                assert_eq!(p.scope.as_str(), v["scope"].as_str().unwrap(), "{id}");
+                let mut f32_le = Vec::new();
+                for (li, l) in p.layers.iter().enumerate() {
+                    let (k, val) = dequantize_mkkv_layer_with_scope_to_f32(
+                        l,
+                        p.scope,
+                        p.quant,
+                        p.n_tokens,
+                        p.n_kv_heads,
+                    )
+                    .unwrap_or_else(|e| panic!("dequant {id} layer {}: {e}", l.layer_id));
+                    assert!(k.iter().chain(&val).all(|x| x.is_finite()), "{id}");
+                    if li == 0 {
+                        let exp_first8: Vec<f32> = v["dequant_f32_first8"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|x| x.as_f64().unwrap() as f32)
+                            .collect();
+                        assert_eq!(&k[..8], exp_first8.as_slice(), "{id} first8 mismatch");
+                    }
+                    for &x in &k {
+                        f32_le.extend_from_slice(&x.to_le_bytes());
+                    }
+                    if p.scope.is_k_only_mla() {
+                        assert!(val.is_empty(), "{id} MLA layer must return empty V");
+                    } else {
+                        for &x in &val {
+                            f32_le.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
                 }
+                assert_eq!(
+                    sha256_hex(&f32_le),
+                    v["dequant_f32_le_sha256"].as_str().unwrap(),
+                    "{id} dequant_f32_le_sha256 mismatch"
+                );
             }
             "MHSP" => {
                 let p = Qwen4StatePage::decode(&bytes).unwrap();
-                assert_eq!(p.envelope.n_pos, v["n_pos"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    p.envelope.n_pos,
+                    v["n_pos"].as_u64().unwrap() as u32,
+                    "{id}"
+                );
+                let gdn_states: Vec<&[f32]> = p
+                    .layers
+                    .iter()
+                    .filter_map(|l| l.gdn.as_ref().and_then(|g| g.state.as_deref()))
+                    .collect();
+                assert_eq!(
+                    f32_slices_sha256(&gdn_states),
+                    v["decoded_state_f32_le_sha256"].as_str().unwrap(),
+                    "{id} gdn state digest"
+                );
+                let mut kv_vecs = Vec::new();
+                for l in &p.layers {
+                    if let (Some(k), Some(val)) = (&l.k_bytes, &l.v_bytes) {
+                        kv_vecs.push(
+                            dequantize_hybrid_kv_to_f32(
+                                k,
+                                p.header.kv_type.is_q8_0(),
+                                p.envelope.n_pos,
+                                p.header.n_kv_heads,
+                                p.header.head_dim,
+                                "k",
+                            )
+                            .unwrap(),
+                        );
+                        kv_vecs.push(
+                            dequantize_hybrid_kv_to_f32(
+                                val,
+                                p.header.kv_type.is_q8_0(),
+                                p.envelope.n_pos,
+                                p.header.n_kv_heads,
+                                p.header.head_dim,
+                                "v",
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                let kv_refs: Vec<&[f32]> = kv_vecs.iter().map(Vec::as_slice).collect();
+                assert_eq!(
+                    f32_slices_sha256(&kv_refs),
+                    v["decoded_kv_f32_le_sha256"].as_str().unwrap(),
+                    "{id} kv digest"
+                );
+                assert_eq!(
+                    f32_slices_sha256(&[p.ple_conv.as_slice()]),
+                    v["ple_conv_f32_le_sha256"].as_str().unwrap(),
+                    "{id} ple_conv digest"
+                );
             }
             "CHSP" => {
                 let p = CascadeStatePage::decode(&bytes).unwrap();
-                assert_eq!(p.envelope.n_pos, v["n_pos"].as_u64().unwrap() as u32);
+                assert_eq!(
+                    p.envelope.n_pos,
+                    v["n_pos"].as_u64().unwrap() as u32,
+                    "{id}"
+                );
+                let ssm_slices: Vec<&[f32]> = p
+                    .mamba_layers
+                    .iter()
+                    .map(|l| l.ssm_state.as_slice())
+                    .collect();
+                assert_eq!(
+                    f32_slices_sha256(&ssm_slices),
+                    v["decoded_ssm_f32_le_sha256"].as_str().unwrap(),
+                    "{id} ssm digest"
+                );
+                let mut kv_vecs = Vec::new();
+                for l in &p.attn_layers {
+                    kv_vecs.push(
+                        dequantize_hybrid_kv_to_f32(
+                            &l.k_bytes,
+                            p.header.kv_type.is_q8_0(),
+                            p.envelope.n_pos,
+                            p.header.n_kv_heads,
+                            p.header.head_dim,
+                            "k",
+                        )
+                        .unwrap(),
+                    );
+                    kv_vecs.push(
+                        dequantize_hybrid_kv_to_f32(
+                            &l.v_bytes,
+                            p.header.kv_type.is_q8_0(),
+                            p.envelope.n_pos,
+                            p.header.n_kv_heads,
+                            p.header.head_dim,
+                            "v",
+                        )
+                        .unwrap(),
+                    );
+                }
+                let kv_refs: Vec<&[f32]> = kv_vecs.iter().map(Vec::as_slice).collect();
+                assert_eq!(
+                    f32_slices_sha256(&kv_refs),
+                    v["decoded_kv_f32_le_sha256"].as_str().unwrap(),
+                    "{id} kv digest"
+                );
+                assert_eq!(
+                    f32_slices_sha256(&[p.last_hidden.as_slice()]),
+                    v["last_hidden_f32_le_sha256"].as_str().unwrap(),
+                    "{id} last_hidden digest"
+                );
             }
             other => panic!("unexpected conformance format {other}"),
         }
     }
 
     let neg = root["negative"].as_array().unwrap();
-    assert!(neg.len() >= 33);
+    assert_eq!(neg.len(), 38, "expected 38 v1.2.0 negative vectors");
     for v in neg {
+        let id = v["id"].as_str().unwrap();
+        let exp_err = v["expected_error"].as_str().unwrap();
         let bytes = fs::read(conf_dir.join(v["path"].as_str().unwrap())).unwrap();
-        let bad = match PageFormat::detect(&bytes) {
-            Ok(PageFormat::Mkkv) => decode_mkkv(&bytes).is_err(),
-            Ok(PageFormat::Mhsp) => Qwen4StatePage::decode(&bytes).is_err(),
-            Ok(PageFormat::Chsp) => CascadeStatePage::decode(&bytes).is_err(),
-            Err(_) => true,
+        let strict_bolt = v
+            .get("strict_bolt_geometry")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
+        let err_msg = match PageFormat::detect(&bytes) {
+            Ok(PageFormat::Mkkv) => decode_mkkv_with_options(&bytes, strict_bolt)
+                .expect_err(&format!("negative MKKV fixture must fail: {id}"))
+                .to_string(),
+            Ok(PageFormat::Mhsp) => Qwen4StatePage::decode(&bytes)
+                .expect_err(&format!("negative MHSP fixture must fail: {id}"))
+                .to_string(),
+            Ok(PageFormat::Chsp) => CascadeStatePage::decode(&bytes)
+                .expect_err(&format!("negative CHSP fixture must fail: {id}"))
+                .to_string(),
+            Err(e) => e.to_string(),
         };
-        assert!(bad, "negative fixture must fail: {}", v["path"]);
+        assert_matches_expected_error(id, exp_err, &err_msg);
     }
+
+    // Numeric parity vector (68th vector in v1.2.0 suite: direct FP32 division boundary).
+    let q8_par = &root["numeric_parity"]["q8_0_direct_division_boundary"];
+    let q8_inp: Vec<f32> = q8_par["input_f32_32"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap() as f32)
+        .collect();
+    let q8_got = quantize_f32_to_q8_0_bytes(&q8_inp, "q8_0_parity").unwrap();
+    let q8_hex: String = q8_got.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        q8_hex,
+        q8_par["expected_q8_0_hex"].as_str().unwrap(),
+        "q8_0_direct_division_boundary mismatch"
+    );
 
     let rope_vecs = root["rope"].as_array().unwrap();
     assert_eq!(rope_vecs.len(), 3);
@@ -1555,6 +1751,47 @@ fn security_hardening_and_official_conformance_vectors() {
             other => panic!("unhandled negative_security vector {other}"),
         }
     }
+}
+
+fn assert_matches_expected_error(id: &str, exp_err: &str, msg: &str) {
+    let lower = msg.to_ascii_lowercase();
+    let ok = match exp_err {
+        "bad_magic" => lower.contains("magic"),
+        "bad_version" => lower.contains("version"),
+        "truncated" => {
+            lower.contains("truncat") || lower.contains("too short") || lower.contains("size")
+        }
+        "trailing_bytes" => lower.contains("trailing"),
+        "nonzero_flags" => lower.contains("flag"),
+        "enable_thinking_forbidden" => lower.contains("enable_thinking") || lower.contains("flag"),
+        "invalid_quant_id" => {
+            lower.contains("quant") || lower.contains("restricted") || lower.contains("forbidden")
+        }
+        "unsupported_kv_type" => lower.contains("kv_type") || lower.contains("f32"),
+        "non_canonical_int8" => lower.contains("-128") || lower.contains("non-canonical"),
+        "negative_scale" => lower.contains("negative"),
+        "non_canonical_zero_scale" => lower.contains("zero scale"),
+        "non_finite" => lower.contains("non-finite") || lower.contains("finite"),
+        "prefix_sha_mismatch" => {
+            lower.contains("prefix_token_sha256") || lower.contains("mismatch")
+        }
+        "invalid_layer_id" => lower.contains("layer") || lower.contains("is_global"),
+        "n_pos_exceeds_tmax" => lower.contains("n_pos") || lower.contains("tmax"),
+        "invalid_header" => {
+            lower.contains("head_dim")
+                || lower.contains("header")
+                || lower.contains("ssm_inner")
+                || lower.contains("layer_pattern")
+                || lower.contains("position_contract")
+                || lower.contains("printable")
+                || lower.contains("power of 2")
+        }
+        other => panic!("unmapped expected_error {other:?} for fixture {id}"),
+    };
+    assert!(
+        ok,
+        "fixture {id}: expected error category {exp_err:?}, got unrelated error: {msg}"
+    );
 }
 
 fn read_f32_le_file(path: &Path) -> Vec<f32> {
@@ -1873,13 +2110,16 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_fail_closed() {
         let lux_model::mongrelkv::MongrelPayload::Mkkv(mkkv) = &verified.payload else {
             panic!("expected MKKV");
         };
+        assert_eq!(mkkv.scope, MongrelKvScope::GenericGlobal);
         let got_lids: Vec<u16> = mkkv.layers.iter().map(|l| l.layer_id).collect();
         assert_eq!(got_lids, lids);
         assert!(mkkv.layers.iter().all(|l| l.is_global));
 
         // Manifest layer_set mismatch must fail closed
-        let mut bad_man = MemoryPageManifest::default();
-        bad_man.layer_set = vec![5, 11];
+        let bad_man = MemoryPageManifest {
+            layer_set: vec![5, 11],
+            ..MemoryPageManifest::default()
+        };
         assert!(
             verify_bytes(
                 &wire,
@@ -1903,16 +2143,260 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_and_fail_closed() {
         build_scope8_bf16(2, 1, 1, &(0u16..65).collect::<Vec<_>>(), 32, 1),
     ] {
         assert!(
-            verify_bytes(
-                &bad,
+            verify_bytes(&bad, None, None, &MongrelRequest::default(), &cfg, &policy,).is_err(),
+            "malformed scope_id=8 must fail closed"
+        );
+    }
+}
+
+#[test]
+fn mkkv_v120_fwht_hydration_and_generic_mla_fail_closed() {
+    use lux_model::mongrelkv::extract_mkkv_page;
+
+    let globals = [5usize, 11, 17, 23];
+    let sparse_w = TransformerWeights::synthetic_sparse_global_swa(
+        256, 24, 64, 128, 2, 2, 32, &globals, 512, 4242,
+    );
+    let sys: Vec<u32> = vec![5, 6, 7, 8];
+    let doc: Vec<u32> = vec![10, 20, 30, 40];
+    let query: Vec<u32> = vec![70, 71, 72];
+    let cfg = MongrelConfig::default();
+    let policy = PageSecurityPolicy::default();
+
+    let rt = LuxRuntime::new(sparse_w.clone(), photon_cfg());
+    let mut live_cache = rt.new_cache(0, true).unwrap();
+    rt.prefill_from_offset(&doc, 0, &mut live_cache).unwrap();
+
+    // Reference BF16 baseline at pos_offset=0 and pos_offset=4 for numerical parity checks.
+    let bf16_ref_blob = extract_mkkv_page(
+        &sparse_w,
+        &live_cache,
+        MongrelKvScope::Fa5To23GlobalOnly,
+        KvQuantKind::Bf16,
+        false,
+    )
+    .unwrap();
+    let bf16_v0 = verify_bytes(
+        &bf16_ref_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let mut ref_c0 = rt.new_cache(0, false).unwrap();
+    hydrate_cache(&sparse_w, &mut ref_c0, &bf16_v0).unwrap();
+    let (ref_logits_0, _, _) = rt
+        .prefill_from_offset(&query, doc.len() as u64, &mut ref_c0)
+        .unwrap();
+
+    let bf16_v4 = verify_bytes(
+        &bf16_ref_blob,
+        None,
+        None,
+        &MongrelRequest {
+            pos_offset: sys.len() as u32,
+            captured_origin: Some(0),
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let mut ref_c4 = rt.new_cache(0, false).unwrap();
+    rt.prefill_from_offset(&sys, 0, &mut ref_c4).unwrap();
+    hydrate_cache(&sparse_w, &mut ref_c4, &bf16_v4).unwrap();
+    let (ref_logits_4, _, _) = rt
+        .prefill_from_offset(&query, (sys.len() + doc.len()) as u64, &mut ref_c4)
+        .unwrap();
+
+    // 1. layer_quant_id 4 (k_int8_v_int4_g32_fwht) & 5 (k_int4_v_int4_g32_fwht):
+    //    extract -> verify -> hydrate at BOTH pos_offset=0 and RoPE-rebased pos_offset=4
+    //    across Fa5To23GlobalOnly and GenericGlobal, checking finite bounded logit parity.
+    for scope in [
+        MongrelKvScope::Fa5To23GlobalOnly,
+        MongrelKvScope::GenericGlobal,
+    ] {
+        for quant in [
+            KvQuantKind::KInt8VInt4Group32Fwht,
+            KvQuantKind::KInt4VInt4Group32Fwht,
+        ] {
+            let blob = extract_mkkv_page(&sparse_w, &live_cache, scope, quant, false)
+                .unwrap_or_else(|e| panic!("extract {scope:?}/{quant:?}: {e}"));
+
+            // pos_offset = 0
+            let v0 =
+                verify_bytes(&blob, None, None, &MongrelRequest::default(), &cfg, &policy).unwrap();
+            let mut c0 = rt.new_cache(0, false).unwrap();
+            let rep0 = hydrate_cache(&sparse_w, &mut c0, &v0).unwrap();
+            assert_eq!(rep0.attn_layers, vec![5, 11, 17, 23]);
+            assert_eq!(rep0.skipped_swa_layers.len(), 20);
+            let (logits0, _, _) = rt
+                .prefill_from_offset(&query, doc.len() as u64, &mut c0)
+                .unwrap();
+            assert_eq!(logits0.len(), ref_logits_0.len());
+            let mut max_diff0 = 0.0f32;
+            for (&a, &b) in logits0.iter().zip(&ref_logits_0) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{scope:?}/{quant:?} pos_offset=0 non-finite logit"
+                );
+                let diff = (a - b).abs();
+                if diff > max_diff0 {
+                    max_diff0 = diff;
+                }
+            }
+            assert!(
+                max_diff0 < 0.25,
+                "{scope:?}/{quant:?} pos_offset=0 logit diff {max_diff0}"
+            );
+
+            // pos_offset = 4 (RoPE-rebased)
+            let v4 = verify_bytes(
+                &blob,
                 None,
                 None,
-                &MongrelRequest::default(),
+                &MongrelRequest {
+                    pos_offset: sys.len() as u32,
+                    captured_origin: Some(0),
+                    ..MongrelRequest::default()
+                },
                 &cfg,
                 &policy,
             )
-            .is_err(),
-            "malformed scope_id=8 must fail closed"
-        );
+            .unwrap();
+            let mut c4 = rt.new_cache(0, false).unwrap();
+            rt.prefill_from_offset(&sys, 0, &mut c4).unwrap();
+            let rep4 = hydrate_cache(&sparse_w, &mut c4, &v4).unwrap();
+            assert_eq!(rep4.attn_layers, vec![5, 11, 17, 23]);
+            let (logits4, _, _) = rt
+                .prefill_from_offset(&query, (sys.len() + doc.len()) as u64, &mut c4)
+                .unwrap();
+            assert_eq!(logits4.len(), ref_logits_4.len());
+            let mut max_diff4 = 0.0f32;
+            for (&a, &b) in logits4.iter().zip(&ref_logits_4) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{scope:?}/{quant:?} pos_offset=4 non-finite logit"
+                );
+                let diff = (a - b).abs();
+                if diff > max_diff4 {
+                    max_diff4 = diff;
+                }
+            }
+            assert!(
+                max_diff4 < 0.25,
+                "{scope:?}/{quant:?} pos_offset=4 logit diff {max_diff4}"
+            );
+        }
+    }
+
+    // 1b. GenericGlobal extraction on a non-Bolt layer layout ([2, 5] in a 6-layer model).
+    let custom_w = TransformerWeights::synthetic_sparse_global_swa(
+        256,
+        6,
+        64,
+        128,
+        2,
+        2,
+        32,
+        &[2, 5],
+        512,
+        9001,
+    );
+    let rt_custom = LuxRuntime::new(custom_w.clone(), photon_cfg());
+    let mut custom_cache = rt_custom.new_cache(0, true).unwrap();
+    rt_custom
+        .prefill_from_offset(&doc, 0, &mut custom_cache)
+        .unwrap();
+    let custom_blob = extract_mkkv_page(
+        &custom_w,
+        &custom_cache,
+        MongrelKvScope::GenericGlobal,
+        KvQuantKind::KInt8VInt4Group32Fwht,
+        false,
+    )
+    .unwrap();
+    let custom_v = verify_bytes(
+        &custom_blob,
+        None,
+        None,
+        &MongrelRequest::default(),
+        &cfg,
+        &policy,
+    )
+    .unwrap();
+    let (_, custom_rep) = rt_custom
+        .generate_greedy_with_mongrel_kv(&query, 3, &custom_v)
+        .unwrap();
+    assert_eq!(custom_rep.attn_layers, vec![2, 5]);
+    assert_eq!(custom_rep.skipped_swa_layers, vec![0, 1, 3, 4]);
+
+    // 2. scope_id=9 (generic_mla) with layer_quant_id 6 (mla_int4_g32_fwht, hd=512) and
+    //    7 (mla_int4_g32_fwht_b512, hd=576): decodes & verifies via v1.2.0 codec, then fails
+    //    closed cleanly in check_page_compatibility / hydrate_cache without mutating cache.
+    for (quant, hd) in [
+        (KvQuantKind::MlaInt4Group32Fwht, 512u16),
+        (KvQuantKind::MlaInt4Group32FwhtB512, 576u16),
+    ] {
+        let k_vals: Vec<f32> = (0..(2 * usize::from(hd)))
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let (kd, vd, ks, vs) =
+            quantize_mkkv_layer_kv(&k_vals, None, MongrelKvScope::GenericMla, quant, 2, 1, hd)
+                .unwrap();
+        assert!(vd.is_empty() && vs.is_empty());
+        let page = MkkvPage {
+            scope: MongrelKvScope::GenericMla,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: 2,
+            n_kv_heads: 1,
+            is_mixed_v2: true,
+            layers: vec![MkkvLayer {
+                layer_id: 0,
+                head_dim: hd,
+                is_global: true,
+                quant: Some(quant),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            }],
+        };
+        let blob = encode_mkkv_v2_with_options(&page, false).unwrap();
+        let verified =
+            verify_bytes(&blob, None, None, &MongrelRequest::default(), &cfg, &policy).unwrap();
+        assert!(matches!(
+            check_page_compatibility(&sparse_w, &verified),
+            Err(MongrelError::UnsupportedArchitecture(_))
+        ));
+        let mut fresh_cache = rt.new_cache(0, false).unwrap();
+        assert!(hydrate_cache(&sparse_w, &mut fresh_cache, &verified).is_err());
+        assert_eq!(fresh_cache.seq_len, 0);
+        assert!(!fresh_cache.is_mongrel_hydrated());
+
+        // Independent MLA scope vs MLA quant extraction rejections.
+        assert!(matches!(
+            extract_mkkv_page(
+                &sparse_w,
+                &live_cache,
+                MongrelKvScope::GenericMla,
+                KvQuantKind::Bf16,
+                false
+            ),
+            Err(MongrelError::UnsupportedArchitecture(_))
+        ));
+        assert!(matches!(
+            extract_mkkv_page(
+                &sparse_w,
+                &live_cache,
+                MongrelKvScope::Fa5To23GlobalOnly,
+                quant,
+                false
+            ),
+            Err(MongrelError::UnsupportedArchitecture(_))
+        ));
     }
 }
