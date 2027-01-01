@@ -1008,6 +1008,7 @@ struct MongrelCliArgs {
     rope_base: Option<f64>,
     rope_dim: Option<u32>,
     rope_style: Option<String>,
+    strict_disk_reverify: bool,
 }
 
 impl MongrelCliArgs {
@@ -1035,6 +1036,7 @@ impl MongrelCliArgs {
             || self.rope_base.is_some()
             || self.rope_dim.is_some()
             || self.rope_style.is_some()
+            || self.strict_disk_reverify
     }
 
     fn has_per_page_option(&self) -> bool {
@@ -1109,6 +1111,7 @@ fn build_mongrel_state(
 
     let mut cfg = MongrelConfig {
         allowed_dirs: m.allowed_dirs.clone(),
+        strict_disk_reverify: m.strict_disk_reverify,
         ..MongrelConfig::default()
     };
     cfg.policy.require_manifest = m.require_manifest;
@@ -1260,7 +1263,7 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
                              [--sched none|a|b|c3] [--backing-format k8v4|bf16|k8|k4|f32|none] \
                              [--cache-mode ragged|photon] [--prompt <str>] [--prompt-file <path>] \
                              [--max-new-tokens N] [--block-size N] [--recent-window N] \
-                             [--enable-mongrel-kv-dir <dir> --mongrel-kv-page <path> ...]"
+                             [--enable-mongrel-kv-dir <dir> --mongrel-kv-page <path> [--mongrel-kv-strict-disk-reverify] ...]"
                             .to_string(),
                 });
             }
@@ -1481,6 +1484,14 @@ fn cmd_gguf_run(args: &[String]) -> Result<CliOutput, CliError> {
                 mongrel.rope_style = Some(
                     take_opt_value(args, &mut i, "--mongrel-kv-rope-style", inline)?.to_string(),
                 );
+            }
+            "--mongrel-kv-strict-disk-reverify" => {
+                if inline.is_some() {
+                    return Err(CliError::Usage(
+                        "--mongrel-kv-strict-disk-reverify does not accept a value".to_string(),
+                    ));
+                }
+                mongrel.strict_disk_reverify = true;
             }
             other => {
                 return Err(CliError::Usage(format!(

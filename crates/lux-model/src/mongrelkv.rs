@@ -10,14 +10,15 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use mongrelkv as codec;
 
 use lux_math::rope::apply_rope_partial;
 use mongrelkv::security::{
-    constant_time_eq, escape_standard_cache_salt, parse_hex_32, parse_manifest_json,
-    read_base_fingerprint_file, read_confined_page_bundle, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security, BASE_FINGERPRINT_FILENAME,
+    constant_time_eq, crc32_ieee, escape_standard_cache_salt, parse_hex_32, parse_manifest_json,
+    read_base_fingerprint_file, sha256_hex, try_compute_prefix_cache_isolation_salt,
+    verify_page_security, BASE_FINGERPRINT_FILENAME,
 };
 use mongrelkv::{
     decode_mkkv_with_options, dequantize_hybrid_kv_to_f32, dequantize_mkkv_layer_with_scope_to_f32,
@@ -32,8 +33,25 @@ use mongrelkv::{
 };
 
 use crate::forward::{FullAttnLayerCache, LayerAttnWeights, ModelCache, TransformerWeights};
+use crate::mongrelkv_cache::{
+    compute_allowed_dirs_digest, compute_model_compat_digest, compute_policy_static_digest,
+    detect_cache_kv_mode, env_flag_truthy, estimate_digest_entry_bytes,
+    materialize_verified_page_from_digest, open_and_stat_confined_bundle,
+    read_confined_bundle_atomic, resolve_request_provenance, validate_cached_meta_for_request,
+    verify_statted_bundle_unchanged, CachedHydratedPage, CachedStagedDeltaNet, CachedStagedKv,
+    HydratedCacheKey, PathMetaCacheEntry, PathMetaKey, StattedConfinedBundle,
+    VerificationDigestKey, VerifiedDigestCacheEntry,
+};
 use crate::profile::{ArchKind, LayerKind};
 use crate::ModelError;
+
+pub use crate::mongrelkv_cache::{
+    BundleStatIdentity, FileStatIdentity, MongrelCacheHandle, MongrelCacheStats,
+    MongrelHydratedCache, MongrelHydratedCacheStats, DEFAULT_DIGEST_CACHE_MAX_BYTES,
+    DEFAULT_DIGEST_CACHE_MAX_ENTRIES, DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+    DEFAULT_HYDRATED_CACHE_MAX_ENTRIES, DEFAULT_PATH_META_CACHE_MAX_BYTES,
+    DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+};
 
 /// Canonical wire scope ID for architecture-agnostic global-only MKKV pages (`"generic_global"`).
 pub const MKKV_SCOPE_ID_GENERIC_GLOBAL: u8 = 8;
@@ -92,12 +110,62 @@ pub struct MongrelConfig {
     pub rope_base: Option<f64>,
     pub rope_dim: Option<u32>,
     pub rope_style: Option<RopeStyle>,
+    /// Opt-in escape hatch (`false` by default) that bypasses the TOCTOU-safe stat-verified
+    /// path-metadata fast path and forces a full confined disk re-read and re-hash on every hit.
+    /// Also enabled when `LUX_MONGREL_KV_STRICT_DISK_REVERIFY` or
+    /// `MONGRELKV_STRICT_DISK_REVERIFY` is set to a truthy value (`1`/`true`/`yes`/`on`).
+    pub strict_disk_reverify: bool,
+    /// Shared handle to bounded true-LRU digest and stat-verified path-metadata caches.
+    pub caches: MongrelCacheHandle,
 }
 
 impl MongrelConfig {
     /// Returns `true` only when at least one allowed page root is explicitly configured.
     pub fn enabled(&self) -> bool {
         !self.allowed_dirs.is_empty()
+    }
+
+    /// Returns `true` when strict full-disk re-read + re-hash verification is enabled via
+    /// config or the `LUX_MONGREL_KV_STRICT_DISK_REVERIFY` /
+    /// `MONGRELKV_STRICT_DISK_REVERIFY` environment escape hatch.
+    pub fn effective_strict_disk_reverify(&self) -> bool {
+        self.strict_disk_reverify
+            || env_flag_truthy("LUX_MONGREL_KV_STRICT_DISK_REVERIFY")
+            || env_flag_truthy("MONGRELKV_STRICT_DISK_REVERIFY")
+    }
+
+    /// Returns live hit/miss/eviction/read counters for verification and stat-verified caches.
+    pub fn cache_stats(&self) -> MongrelCacheStats {
+        self.caches.inner.stats()
+    }
+
+    /// Clears all entries in the bounded verified-page digest cache.
+    pub fn invalidate_digest_cache(&self) {
+        self.caches.inner.invalidate_digest_cache();
+    }
+
+    /// Clears all entries in the bounded stat-verified path-metadata cache.
+    pub fn invalidate_path_meta_cache(&self) {
+        self.caches.inner.invalidate_path_meta();
+    }
+
+    /// Evicts stat-verified path-metadata entries referencing `path` (matching raw, relative,
+    /// resolved, and canonical path aliases across `self.allowed_dirs`).
+    pub fn invalidate_path_meta_for_path(&self, path: &Path) {
+        self.caches
+            .inner
+            .invalidate_path_meta_for_path(path, &self.allowed_dirs);
+    }
+
+    /// Evicts stat-verified path-metadata entries belonging to `tenant_id`, keeping other tenants warm.
+    pub fn invalidate_path_meta_for_tenant(&self, tenant_id: &str) {
+        self.caches.inner.invalidate_path_meta_for_tenant(tenant_id);
+    }
+
+    /// Clears both the verified-page digest cache and the stat-verified path-metadata cache.
+    pub fn invalidate_all_caches(&self) {
+        self.caches.inner.invalidate_path_meta();
+        self.caches.inner.invalidate_digest_cache();
     }
 
     /// Loads `<model_dir>/mindfall_base_fingerprint.json` if present (rejecting symlinks and
@@ -394,13 +462,17 @@ fn merge_policy(
     Ok(p)
 }
 
-/// Loads and cryptographically verifies a confined MongrelKV page bundle from disk using a
-/// single pinned parent directory descriptor (`read_confined_page_bundle`, `SECURITY.md` §4).
+/// Loads and cryptographically verifies a confined MongrelKV page bundle from disk using
+/// descriptor-pinned `O_NOFOLLOW` confinement (`SECURITY.md` §4) and a TOCTOU-safe
+/// stat-verified path-metadata fast path (`(dev, ino, size, mtime, ctime)`).
 ///
-/// The confined disk read cap follows `resolve_max_mkkv_blob_bytes()` (`1 GiB` default,
-/// matching `MAX_HYBRID_PAGE_BYTES`, configurable fail-closed via `MONGRELKV_MAX_BLOB_BYTES`)
-/// while preserving `#![forbid(unsafe_code)]` and single-`dirfd` sidecar confinement; each
-/// format decoder then enforces its own wire/decoded ceiling after magic detection.
+/// Under the default (`strict_disk_reverify == false`), opens the confined file descriptors,
+/// verifies `S_ISREG` and bounded size via `fstat(fd)`, and checks the lightweight path-metadata
+/// and verified-page digest caches BEFORE reading any page bytes from disk, re-verifying bundle
+/// identity immediately before returning on a warm hit. On any stat mismatch, miss, or
+/// `strict_disk_reverify == true`, evicts stale metadata fail-closed and reads atomically via
+/// single-`parent_fd` `read_confined_page_bundle` with pre/post stat stability checks while
+/// preserving `#![forbid(unsafe_code)]`.
 pub fn load_page(
     req: &MongrelRequest,
     cfg: &MongrelConfig,
@@ -414,21 +486,188 @@ pub fn load_page(
         ));
     }
     let max_blob = resolve_max_mkkv_blob_bytes()?;
-    let bundle = read_confined_page_bundle(&req.page_path, &cfg.allowed_dirs, max_blob)?;
-    let manifest = bundle
-        .manifest_json
-        .as_deref()
-        .map(parse_manifest_json)
-        .transpose()?;
     let policy = merge_policy(&cfg.policy, req)?;
-    verify_bytes(
-        &bundle.page_bytes,
-        manifest,
-        bundle.raw_bytes.as_deref(),
+    let policy_static_digest = compute_policy_static_digest(cfg)?;
+    let strict_disk_reverify = cfg.effective_strict_disk_reverify();
+
+    let (pre_stat, pm_key) = if !strict_disk_reverify {
+        let statted = open_and_stat_confined_bundle(&req.page_path, &cfg.allowed_dirs, max_blob)?;
+        let key = PathMetaKey {
+            allowed_dirs_digest: compute_allowed_dirs_digest(&cfg.allowed_dirs),
+            tenant_id: req.tenant_id.clone().unwrap_or_default(),
+            page_path: req.page_path.to_string_lossy().into_owned(),
+            policy_static_digest: policy_static_digest.clone(),
+        };
+        match cfg.caches.inner.get_path_meta(&key) {
+            Some(meta) if meta.bundle_id == statted.bundle_id => {
+                let validated = validate_cached_meta_for_request(
+                    cfg,
+                    req,
+                    &policy,
+                    meta.format,
+                    &meta.page_sha256,
+                    meta.page_crc32,
+                    meta.manifest.as_ref(),
+                    meta.raw_sidecar_verified,
+                )?;
+                if let Some(cached) = cfg.caches.inner.get_digest_hit_only(&meta.digest_key) {
+                    if !verify_statted_bundle_unchanged(&statted, max_blob)? {
+                        cfg.caches.inner.evict_stale_path_meta(&key);
+                        return Err(MongrelError::Security(format!(
+                            "confined bundle for '{}' changed before cache return (TOCTOU)",
+                            statted.page_leaf
+                        )));
+                    }
+                    cfg.caches.inner.record_stat_path_hit();
+                    return Ok(materialize_verified_page_from_digest(&cached, validated));
+                }
+                // Decoded payload was evicted from the digest cache -> fall back to disk read.
+                cfg.caches.inner.record_stat_path_miss();
+                cfg.caches.inner.remove_path_meta(&key);
+            }
+            Some(_) => {
+                // File stat identity changed (including same-size overwrite + mtime restore where
+                // ctime advances) -> evict stale metadata fail-closed and re-read atomically.
+                cfg.caches.inner.evict_stale_path_meta(&key);
+            }
+            None => {
+                cfg.caches.inner.record_stat_path_miss();
+            }
+        }
+        (Some(statted), Some(key))
+    } else {
+        (None, None)
+    };
+
+    let (verified, _crc32) = load_page_from_confined_disk(
+        pre_stat,
+        max_blob,
         req,
         cfg,
         &policy,
-    )
+        policy_static_digest,
+        pm_key,
+    )?;
+    Ok(verified)
+}
+
+fn load_page_from_confined_disk(
+    pre_stat: Option<StattedConfinedBundle>,
+    max_blob: usize,
+    req: &MongrelRequest,
+    cfg: &MongrelConfig,
+    policy: &PageSecurityPolicy,
+    policy_static_digest: String,
+    pm_key: Option<PathMetaKey>,
+) -> Result<(VerifiedMongrelPage, u32), MongrelError> {
+    let read_bundle =
+        read_confined_bundle_atomic(&req.page_path, &cfg.allowed_dirs, max_blob, pre_stat)?;
+    cfg.caches.inner.record_disk_read();
+
+    let page_crc32 = crc32_ieee(&read_bundle.page_bytes);
+    let page_sha256 = sha256_hex(&read_bundle.page_bytes);
+    let manifest_sha256 = read_bundle.manifest_bytes.as_deref().map(sha256_hex);
+    let raw_sha256 = read_bundle.raw_bytes.as_deref().map(sha256_hex);
+    let digest_key = VerificationDigestKey {
+        page_sha256: page_sha256.clone(),
+        page_crc32,
+        manifest_sha256,
+        raw_sha256,
+        policy_static_digest,
+    };
+
+    if let Some(cached) = cfg.caches.inner.get_by_digest(&digest_key) {
+        let validated = validate_cached_meta_for_request(
+            cfg,
+            req,
+            policy,
+            cached.format,
+            &cached.page_sha256,
+            cached.page_crc32,
+            cached.manifest.as_ref(),
+            cached.raw_sidecar_verified,
+        )?;
+        let verified = materialize_verified_page_from_digest(&cached, validated);
+        if let (Some(key), Some(bundle_id), Some(rel_page_path), Some(resolved_path)) = (
+            pm_key,
+            read_bundle.stable_bundle_id,
+            read_bundle.rel_page_path,
+            read_bundle.resolved_path,
+        ) {
+            cfg.caches.inner.insert_path_meta(
+                key,
+                PathMetaCacheEntry {
+                    bundle_id,
+                    rel_page_path,
+                    resolved_path,
+                    canonical_path: read_bundle.canonical_path,
+                    digest_key,
+                    format: cached.format,
+                    page_sha256: cached.page_sha256,
+                    page_crc32: cached.page_crc32,
+                    n_tokens: cached.n_tokens,
+                    manifest: cached.manifest,
+                    raw_sidecar_verified: cached.raw_sidecar_verified,
+                },
+            );
+        }
+        return Ok((verified, page_crc32));
+    }
+
+    let manifest = read_bundle
+        .manifest_bytes
+        .as_deref()
+        .map(parse_manifest_json)
+        .transpose()?;
+    let raw_sidecar_verified = read_bundle.raw_bytes.is_some();
+    let verified = verify_bytes(
+        &read_bundle.page_bytes,
+        manifest,
+        read_bundle.raw_bytes.as_deref(),
+        req,
+        cfg,
+        policy,
+    )?;
+
+    let digest_entry = VerifiedDigestCacheEntry {
+        format: verified.format,
+        page_sha256: verified.page_sha256.clone(),
+        page_crc32,
+        n_tokens: verified.n_tokens,
+        manifest: verified.manifest.clone(),
+        raw_sidecar_verified,
+        payload: Arc::new(verified.payload.clone()),
+    };
+    let cache_bytes =
+        estimate_digest_entry_bytes(&digest_key, &digest_entry).max(read_bundle.page_bytes.len());
+    cfg.caches
+        .inner
+        .insert_digest(digest_key.clone(), digest_entry, cache_bytes);
+    if let (Some(key), Some(bundle_id), Some(rel_page_path), Some(resolved_path)) = (
+        pm_key,
+        read_bundle.stable_bundle_id,
+        read_bundle.rel_page_path,
+        read_bundle.resolved_path,
+    ) {
+        cfg.caches.inner.insert_path_meta(
+            key,
+            PathMetaCacheEntry {
+                bundle_id,
+                rel_page_path,
+                resolved_path,
+                canonical_path: read_bundle.canonical_path,
+                digest_key,
+                format: verified.format,
+                page_sha256: verified.page_sha256.clone(),
+                page_crc32,
+                n_tokens: verified.n_tokens,
+                manifest: verified.manifest.clone(),
+                raw_sidecar_verified,
+            },
+        );
+    }
+
+    Ok((verified, page_crc32))
 }
 
 /// Verifies an in-memory MongrelKV page against `policy` and derives its normative isolation salt.
@@ -454,88 +693,11 @@ pub fn verify_bytes(
 
     let format = PageFormat::detect(blob)?;
     let page_sha256 = sha256_hex(blob);
-
-    if let Some(ref bfp) = req.base_fingerprint {
-        parse_hex_32(bfp, "request base_fingerprint")?;
-        if manifest
-            .as_ref()
-            .and_then(|m| m.base_fingerprint.as_ref()?.vo_basis_sha256.as_ref())
-            .is_none()
-        {
-            return Err(MongrelError::Security(
-                "base_fingerprint pin requires manifest with vo_basis_sha256".into(),
-            ));
-        }
-    }
-    if req.system_prompt_sha256.is_some()
-        && manifest
-            .as_ref()
-            .and_then(|m| m.system_prompt_sha256.as_ref())
-            .is_none()
-    {
-        return Err(MongrelError::Security(
-            "system_prompt_sha256 pin requires manifest with system_prompt_sha256".into(),
-        ));
-    }
-
-    // Resolve and authenticate effective request system_prompt_sha256 when raw text is given.
-    let bound_sys: Option<String> = match (&req.system_prompt, &req.system_prompt_sha256) {
-        (Some(text), Some(asked)) => {
-            parse_hex_32(asked, "request system_prompt_sha256")?;
-            let actual = sha256_hex(text.as_bytes());
-            if !eq_hex_ct(asked, &actual) {
-                return Err(MongrelError::Security(
-                    "request system_prompt_sha256 disagrees with actual system_prompt".into(),
-                ));
-            }
-            Some(actual)
-        }
-        (Some(text), None) => Some(sha256_hex(text.as_bytes())),
-        (None, Some(asked)) => {
-            parse_hex_32(asked, "request system_prompt_sha256")?;
-            Some(asked.trim().to_ascii_lowercase())
-        }
-        (None, None) => None,
-    };
-
-    if manifest
-        .as_ref()
-        .and_then(|m| m.system_prompt_sha256.as_ref())
-        .is_some()
-        && bound_sys.is_none()
-    {
-        return Err(MongrelError::Security(
-            "page manifest requires system_prompt_sha256 binding".into(),
-        ));
-    }
-
-    let man_origin = manifest.as_ref().and_then(|m| m.captured_token_origin);
-    if let (Some(r), Some(m)) = (req.captured_origin, man_origin) {
-        if r != m {
-            return Err(MongrelError::Security(format!(
-                "request captured_token_origin ({r}) disagrees with manifest ({m})"
-            )));
-        }
-    }
-    let captured_origin = req.captured_origin.or(man_origin).unwrap_or(0);
-
-    let eff_sys = bound_sys
-        .as_deref()
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| m.system_prompt_sha256.as_deref())
-        })
-        .or(policy.expected_system_prompt_sha256.as_deref());
-    let eff_bfp = req
-        .base_fingerprint
-        .as_deref()
-        .or_else(|| {
-            manifest
-                .as_ref()
-                .and_then(|m| m.base_fingerprint.as_ref()?.vo_basis_sha256.as_deref())
-        })
-        .or(policy.expected_base_fingerprint.as_deref());
+    let prov = resolve_request_provenance(req, policy, manifest.as_ref())?;
+    let bound_sys = prov.bound_sys;
+    let captured_origin = prov.captured_origin;
+    let eff_sys = prov.eff_sys.as_deref();
+    let eff_bfp = prov.eff_bfp.as_deref();
 
     let rope_base = req.rope_base.or(cfg.rope_base);
     let rope_dim = req.rope_dim.or(cfg.rope_dim);
@@ -1179,63 +1341,23 @@ pub fn convert_conv_wire_to_lux(
     Ok(out)
 }
 
-enum StagedKv {
-    Photon { k_rot: Vec<f32>, v: Vec<f32> },
-    Ragged { k_pre: Vec<f64>, v_f64: Vec<f64> },
-}
-
-struct StagedDeltaNet {
-    layer_id: usize,
-    recurrent_state: Vec<f32>,
-    conv_state: Vec<f32>,
-}
-
-/// Two-phase atomic hydration of a verified MongrelKV page into `cache`.
-///
-/// Phase 1 validates compatibility, cache alignment, dequantizes, checks finiteness, applies FP64
-/// RoPE rebasing (when `delta_pos != 0`), transposes layouts, and stages every layer buffer before
-/// mutating `cache`. Phase 2 commits all staged tensors and updates `cache.seq_len` /
-/// `cache.mongrel_isolation_salt` only on full success (rolling back on error).
-pub fn hydrate_cache(
+fn stage_hydration_tensors(
     weights: &TransformerWeights,
-    cache: &mut ModelCache,
+    cache: &ModelCache,
     page: &VerifiedMongrelPage,
-) -> Result<HydrationReport, ModelError> {
+) -> Result<CachedHydratedPage, ModelError> {
     check_page_compatibility(weights, page)?;
-    if cache.is_mongrel_hydrated() {
-        return Err(MongrelError::Validation("cache is already MongrelKV-hydrated".into()).into());
-    }
     let pos0 = page.pos_offset as usize;
     let n_tokens = page.n_tokens as usize;
     let end = page.end_pos()?;
-
-    if cache.seq_len != pos0 {
-        return Err(MongrelError::Validation(format!(
-            "cache seq_len ({}) must equal page pos_offset ({pos0})",
-            cache.seq_len
-        ))
-        .into());
-    }
-    for (&lid, layer_cache) in &cache.full_attn {
-        let cur = match layer_cache {
-            FullAttnLayerCache::PhotonSemigroup(ps) => ps.total_tokens(),
-            FullAttnLayerCache::Ragged(rag) => rag.total_tokens(),
-        };
-        if cur != pos0 {
-            return Err(MongrelError::Validation(format!(
-                "layer {lid} KV length ({cur}) disagrees with pos_offset ({pos0})"
-            ))
-            .into());
-        }
-    }
 
     let profile = &weights.profile;
     let h_kv = profile.num_key_value_heads;
     let d = profile.head_dim;
     let positions: Vec<u64> = (pos0 as u64..end as u64).collect();
 
-    let mut staged_kv: Vec<(usize, StagedKv)> = Vec::new();
-    let mut staged_dn: Vec<StagedDeltaNet> = Vec::new();
+    let mut staged_kv: Vec<(usize, CachedStagedKv)> = Vec::new();
+    let mut staged_dn: Vec<CachedStagedDeltaNet> = Vec::new();
     let mut attn_layers = Vec::new();
     let mut skipped_swa_layers = Vec::new();
     let mut deltanet_layers = Vec::new();
@@ -1292,11 +1414,11 @@ pub fn hydrate_cache(
                 let k_hld = transpose_lhd_to_hld(&k_lhd, n_tokens, h_kv, d);
                 let v_hld = transpose_lhd_to_hld(&v_lhd, n_tokens, h_kv, d);
                 let staged = match layer_cache {
-                    FullAttnLayerCache::PhotonSemigroup(_) => StagedKv::Photon {
+                    FullAttnLayerCache::PhotonSemigroup(_) => CachedStagedKv::Photon {
                         k_rot: k_hld,
                         v: v_hld,
                     },
-                    FullAttnLayerCache::Ragged(_) => StagedKv::Ragged {
+                    FullAttnLayerCache::Ragged(_) => CachedStagedKv::Ragged {
                         k_pre: inverse_rope_hld_to_f64(&k_hld, &positions, h_kv, cache)?,
                         v_f64: v_hld.into_iter().map(f64::from).collect(),
                     },
@@ -1330,7 +1452,7 @@ pub fn hydrate_cache(
                             dn_state.conv_dim,
                             dn_state.conv_kernel_size,
                         )?;
-                        staged_dn.push(StagedDeltaNet {
+                        staged_dn.push(CachedStagedDeltaNet {
                             layer_id: lid,
                             recurrent_state,
                             conv_state,
@@ -1368,11 +1490,11 @@ pub fn hydrate_cache(
                         let k_hld = transpose_lhd_to_hld(&k_lhd, n_tokens, h_kv, d);
                         let v_hld = transpose_lhd_to_hld(&v_lhd, n_tokens, h_kv, d);
                         let staged = match layer_cache {
-                            FullAttnLayerCache::PhotonSemigroup(_) => StagedKv::Photon {
+                            FullAttnLayerCache::PhotonSemigroup(_) => CachedStagedKv::Photon {
                                 k_rot: k_hld,
                                 v: v_hld,
                             },
-                            FullAttnLayerCache::Ragged(_) => StagedKv::Ragged {
+                            FullAttnLayerCache::Ragged(_) => CachedStagedKv::Ragged {
                                 k_pre: inverse_rope_hld_to_f64(&k_hld, &positions, h_kv, cache)?,
                                 v_f64: v_hld.into_iter().map(f64::from).collect(),
                             },
@@ -1389,25 +1511,176 @@ pub fn hydrate_cache(
         MongrelPayload::Chsp(_) => unreachable!("rejected in check_page_compatibility"),
     }
 
-    // Phase 2: Commit staged KV & DeltaNet states atomically.
-    let mut committed_kv: Vec<usize> = Vec::with_capacity(staged_kv.len());
-    for (lid, staged) in staged_kv {
+    Ok(CachedHydratedPage::new(
+        page.format,
+        page.n_tokens,
+        page.pos_offset,
+        staged_kv,
+        staged_dn,
+        attn_layers,
+        skipped_swa_layers,
+        deltanet_layers,
+    ))
+}
+
+fn validate_cache_ready_for_hydration(cache: &ModelCache, pos0: usize) -> Result<(), ModelError> {
+    if cache.is_mongrel_hydrated() {
+        return Err(MongrelError::Validation("cache is already MongrelKV-hydrated".into()).into());
+    }
+    if cache.seq_len != pos0 {
+        return Err(MongrelError::Validation(format!(
+            "cache seq_len ({}) must equal page pos_offset ({pos0})",
+            cache.seq_len
+        ))
+        .into());
+    }
+    for (&lid, layer_cache) in &cache.full_attn {
+        let cur = match layer_cache {
+            FullAttnLayerCache::PhotonSemigroup(ps) => ps.total_tokens(),
+            FullAttnLayerCache::Ragged(rag) => rag.total_tokens(),
+        };
+        if cur != pos0 {
+            return Err(MongrelError::Validation(format!(
+                "layer {lid} KV length ({cur}) disagrees with pos_offset ({pos0})"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn commit_cached_hydrated_page(
+    weights: &TransformerWeights,
+    cache: &mut ModelCache,
+    staged: &CachedHydratedPage,
+    isolation_salt: &str,
+) -> Result<HydrationReport, ModelError> {
+    let pos0 = staged.pos_offset as usize;
+    let n_tokens = staged.n_tokens as usize;
+    let end = pos0
+        .checked_add(n_tokens)
+        .ok_or_else(|| MongrelError::Validation("pos_offset + n_tokens overflow".into()))?;
+    if end == 0 || end > weights.profile.max_position_embeddings {
+        return Err(MongrelError::Geometry(format!(
+            "page end {end} exceeds max_position_embeddings {}",
+            weights.profile.max_position_embeddings
+        ))
+        .into());
+    }
+    validate_cache_ready_for_hydration(cache, pos0)?;
+
+    // Verify bidirectional exact layer coverage against the live `ModelCache` layer maps so
+    // a cached entry can never silently leave an extra cache layer unhydrated.
+    if staged.attn_layers.len() != staged.staged_kv.len() {
+        return Err(MongrelError::Geometry(format!(
+            "cached attn_layers ({}) disagrees with staged_kv ({})",
+            staged.attn_layers.len(),
+            staged.staged_kv.len()
+        ))
+        .into());
+    }
+    if staged.deltanet_layers.len() != staged.staged_dn.len() {
+        return Err(MongrelError::Geometry(format!(
+            "cached deltanet_layers ({}) disagrees with staged_dn ({})",
+            staged.deltanet_layers.len(),
+            staged.staged_dn.len()
+        ))
+        .into());
+    }
+    if staged.attn_layers.len() + staged.skipped_swa_layers.len() != cache.full_attn.len() {
+        return Err(MongrelError::Geometry(format!(
+            "cached hydration covers {} of {} full_attn cache layers",
+            staged.attn_layers.len() + staged.skipped_swa_layers.len(),
+            cache.full_attn.len()
+        ))
+        .into());
+    }
+    for &lid in cache.full_attn.keys() {
+        let in_staged_kv = staged.staged_kv.iter().any(|(k, _)| *k == lid);
+        let in_skipped = staged.skipped_swa_layers.contains(&lid);
+        if in_staged_kv == in_skipped {
+            return Err(MongrelError::Geometry(format!(
+                "cached hydration does not uniquely account for live full_attn layer {lid}"
+            ))
+            .into());
+        }
+    }
+    if staged.format == PageFormat::Mhsp {
+        if staged.deltanet_layers.len() != cache.deltanet.len() {
+            return Err(MongrelError::Geometry(format!(
+                "cached MHSP hydration covers {} of {} deltanet cache layers",
+                staged.deltanet_layers.len(),
+                cache.deltanet.len()
+            ))
+            .into());
+        }
+        for &lid in cache.deltanet.keys() {
+            if !staged.staged_dn.iter().any(|dn| dn.layer_id == lid) {
+                return Err(MongrelError::Geometry(format!(
+                    "cached MHSP hydration missing staged DeltaNet layer {lid}"
+                ))
+                .into());
+            }
+        }
+    }
+
+    for (lid, kv) in &staged.staged_kv {
+        let Some(lc) = cache.full_attn.get(lid) else {
+            return Err(
+                MongrelError::Geometry(format!("missing FullAttn cache for layer {lid}")).into(),
+            );
+        };
+        let variant_ok = matches!(
+            (lc, kv),
+            (
+                FullAttnLayerCache::PhotonSemigroup(_),
+                CachedStagedKv::Photon { .. }
+            ) | (FullAttnLayerCache::Ragged(_), CachedStagedKv::Ragged { .. })
+        );
+        if !variant_ok {
+            return Err(MongrelError::Validation(format!(
+                "cached KV variant mismatch for layer {lid}"
+            ))
+            .into());
+        }
+    }
+    for dn in &staged.staged_dn {
+        let Some(slot) = cache.deltanet.get(&dn.layer_id) else {
+            return Err(MongrelError::Geometry(format!(
+                "missing DeltaNet cache for layer {}",
+                dn.layer_id
+            ))
+            .into());
+        };
+        if slot.recurrent_state.len() != dn.recurrent_state.len()
+            || slot.conv_state.len() != dn.conv_state.len()
+        {
+            return Err(MongrelError::Geometry(format!(
+                "cached DeltaNet state length mismatch for layer {}",
+                dn.layer_id
+            ))
+            .into());
+        }
+    }
+
+    let positions: Vec<u64> = (pos0 as u64..end as u64).collect();
+    let mut committed_kv: Vec<usize> = Vec::with_capacity(staged.staged_kv.len());
+    for (lid, kv) in &staged.staged_kv {
         let layer_cache = cache
             .full_attn
-            .get_mut(&lid)
+            .get_mut(lid)
             .expect("validated full_attn layer");
-        let res = match (layer_cache, staged) {
-            (FullAttnLayerCache::PhotonSemigroup(ps), StagedKv::Photon { k_rot, v }) => {
-                ps.append(&k_rot, &v, &positions)
+        let res = match (layer_cache, kv) {
+            (FullAttnLayerCache::PhotonSemigroup(ps), CachedStagedKv::Photon { k_rot, v }) => {
+                ps.append(k_rot, v, &positions)
             }
-            (FullAttnLayerCache::Ragged(rag), StagedKv::Ragged { k_pre, v_f64 }) => rag
-                .append_kv(&k_pre, &v_f64, &positions, 1, false)
+            (FullAttnLayerCache::Ragged(rag), CachedStagedKv::Ragged { k_pre, v_f64 }) => rag
+                .append_kv(k_pre, v_f64, &positions, 1, false)
                 .map(|_| ())
                 .map_err(ModelError::from),
-            _ => unreachable!("staged variant matches cache variant"),
+            _ => unreachable!("staged variant verified above"),
         };
         if let Err(err) = res {
-            // Roll back any already-committed KV layers atomically.
             for done_lid in committed_kv {
                 if let Some(lc) = cache.full_attn.get_mut(&done_lid) {
                     let _ = match lc {
@@ -1426,10 +1699,10 @@ pub fn hydrate_cache(
             }
             return Err(err);
         }
-        committed_kv.push(lid);
+        committed_kv.push(*lid);
     }
 
-    for dn in staged_dn {
+    for dn in &staged.staged_dn {
         let slot = cache
             .deltanet
             .get_mut(&dn.layer_id)
@@ -1441,17 +1714,268 @@ pub fn hydrate_cache(
 
     cache.seq_len = end;
     cache.mongrel_prefix_len = end;
-    cache.mongrel_isolation_salt = Some(page.isolation_salt.clone());
+    cache.mongrel_isolation_salt = Some(isolation_salt.to_owned());
 
     Ok(HydrationReport {
-        format: page.format,
-        n_tokens: page.n_tokens,
-        pos_offset: page.pos_offset,
-        attn_layers,
-        skipped_swa_layers,
-        deltanet_layers,
-        isolation_salt: page.isolation_salt.clone(),
+        format: staged.format,
+        n_tokens: staged.n_tokens,
+        pos_offset: staged.pos_offset,
+        attn_layers: staged.attn_layers.clone(),
+        skipped_swa_layers: staged.skipped_swa_layers.clone(),
+        deltanet_layers: staged.deltanet_layers.clone(),
+        isolation_salt: isolation_salt.to_owned(),
     })
+}
+
+/// Two-phase atomic hydration of a verified MongrelKV page into `cache`.
+///
+/// Phase 1 validates compatibility, cache alignment, dequantizes, checks finiteness, applies FP64
+/// RoPE rebasing (when `delta_pos != 0`), transposes layouts, and stages every layer buffer before
+/// mutating `cache`. Phase 2 commits all staged tensors and updates `cache.seq_len` /
+/// `cache.mongrel_isolation_salt` only on full success (rolling back on error).
+pub fn hydrate_cache(
+    weights: &TransformerWeights,
+    cache: &mut ModelCache,
+    page: &VerifiedMongrelPage,
+) -> Result<HydrationReport, ModelError> {
+    validate_cache_ready_for_hydration(cache, page.pos_offset as usize)?;
+    let staged = stage_hydration_tensors(weights, cache, page)?;
+    commit_cached_hydrated_page(weights, cache, &staged, &page.isolation_salt)
+}
+
+/// TOCTOU-safe stat-verified hydrated-first path loader and atomic hydrator.
+///
+/// Under the default (`strict_disk_reverify == false`), opens the confined file descriptors via
+/// `openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifies `S_ISREG` and bounded size via
+/// `fstat(fd)`, checks `(dev, ino, size, mtime, ctime)` against `cfg`'s lightweight path-metadata
+/// cache (zero raw blob retention), re-enforces every per-request security constraint in constant
+/// time, checks `hydrated_cache` BEFORE reading any page bytes from disk or touching the
+/// verified-page digest cache, and re-verifies the confined bundle identity immediately before
+/// committing on a warm hit. On a hydrated hit, performs zero disk blob reads, zero SHA-256
+/// re-hashing, zero wire decoding, and zero KV/DeltaNet dequantization, even if
+/// `cfg.invalidate_digest_cache()` has evicted all host wire blobs. On any stat mismatch, miss,
+/// or `strict_disk_reverify == true`, evicts stale metadata fail-closed and reads atomically via
+/// single-`parent_fd` `read_confined_page_bundle` with pre/post stat stability verification.
+pub fn hydrate_cache_from_path(
+    weights: &TransformerWeights,
+    cache: &mut ModelCache,
+    hydrated_cache: &MongrelHydratedCache,
+    req: &MongrelRequest,
+    cfg: &MongrelConfig,
+) -> Result<HydrationReport, ModelError> {
+    if !cfg.enabled() {
+        return Err(MongrelError::Disabled.into());
+    }
+    if req.page_path.as_os_str().is_empty() {
+        return Err(MongrelError::Validation("page_path must not be empty".into()).into());
+    }
+    validate_cache_ready_for_hydration(cache, req.pos_offset as usize)?;
+
+    let kv_mode = detect_cache_kv_mode(cache)?;
+    let model_compat_digest = compute_model_compat_digest(weights, cache);
+    let max_blob = resolve_max_mkkv_blob_bytes().map_err(MongrelError::from)?;
+    let policy = merge_policy(&cfg.policy, req)?;
+    let policy_static_digest = compute_policy_static_digest(cfg)?;
+    let strict_disk_reverify = cfg.effective_strict_disk_reverify();
+
+    let (pre_stat, pm_key) = if !strict_disk_reverify {
+        let statted = open_and_stat_confined_bundle(&req.page_path, &cfg.allowed_dirs, max_blob)?;
+        let key = PathMetaKey {
+            allowed_dirs_digest: compute_allowed_dirs_digest(&cfg.allowed_dirs),
+            tenant_id: req.tenant_id.clone().unwrap_or_default(),
+            page_path: req.page_path.to_string_lossy().into_owned(),
+            policy_static_digest: policy_static_digest.clone(),
+        };
+        match cfg.caches.inner.get_path_meta(&key) {
+            Some(meta) if meta.bundle_id == statted.bundle_id => {
+                let validated = validate_cached_meta_for_request(
+                    cfg,
+                    req,
+                    &policy,
+                    meta.format,
+                    &meta.page_sha256,
+                    meta.page_crc32,
+                    meta.manifest.as_ref(),
+                    meta.raw_sidecar_verified,
+                )?;
+                let hydrated_key = HydratedCacheKey {
+                    model_compat_digest: model_compat_digest.clone(),
+                    kv_mode,
+                    page_sha256: meta.page_sha256.clone(),
+                    page_crc32: meta.page_crc32,
+                    format: meta.format,
+                    pos_offset: validated.pos_offset,
+                    captured_origin: validated.captured_origin,
+                    rope_base_bits: validated.rope_base.map(f64::to_bits),
+                    rope_dim: validated.rope_dim,
+                    rope_style: validated.rope_style,
+                };
+                if let Some(cached) = hydrated_cache.lookup_hit_only(&hydrated_key) {
+                    if cached.n_tokens != meta.n_tokens {
+                        hydrated_cache.remove(&hydrated_key);
+                        cfg.caches.inner.evict_stale_path_meta(&key);
+                        return Err(MongrelError::Security(format!(
+                            "TOCTOU cached n_tokens mismatch: {} != {}",
+                            cached.n_tokens, meta.n_tokens
+                        ))
+                        .into());
+                    }
+                    if !verify_statted_bundle_unchanged(&statted, max_blob)? {
+                        cfg.caches.inner.evict_stale_path_meta(&key);
+                        return Err(MongrelError::Security(format!(
+                            "confined bundle for '{}' changed before hydrated cache commit (TOCTOU)",
+                            statted.page_leaf
+                        ))
+                        .into());
+                    }
+                    let report = commit_cached_hydrated_page(
+                        weights,
+                        cache,
+                        &cached,
+                        &validated.isolation_salt,
+                    )?;
+                    cfg.caches.inner.record_stat_path_hit();
+                    return Ok(report);
+                }
+                // Hydrated cache miss: try verified-page digest cache before reading disk.
+                // Stage first, then run closing stat verification immediately before commit.
+                if let Some(digest_entry) = cfg.caches.inner.get_digest_hit_only(&meta.digest_key) {
+                    let verified = materialize_verified_page_from_digest(&digest_entry, validated);
+                    let report = hydrate_verified_with_cache(
+                        weights,
+                        cache,
+                        hydrated_cache,
+                        &verified,
+                        digest_entry.page_crc32,
+                        model_compat_digest,
+                        kv_mode,
+                        Some(&|| {
+                            if !verify_statted_bundle_unchanged(&statted, max_blob)? {
+                                cfg.caches.inner.evict_stale_path_meta(&key);
+                                return Err(MongrelError::Security(format!(
+                                    "confined bundle for '{}' changed before digest cache commit (TOCTOU)",
+                                    statted.page_leaf
+                                )));
+                            }
+                            Ok(())
+                        }),
+                    )?;
+                    cfg.caches.inner.record_stat_path_hit();
+                    return Ok(report);
+                }
+                // Evicted from both hydrated and digest caches -> fall back to disk read.
+                cfg.caches.inner.record_stat_path_miss();
+                cfg.caches.inner.remove_path_meta(&key);
+            }
+            Some(_) => {
+                cfg.caches.inner.evict_stale_path_meta(&key);
+            }
+            None => {
+                cfg.caches.inner.record_stat_path_miss();
+            }
+        }
+        (Some(statted), Some(key))
+    } else {
+        (None, None)
+    };
+
+    let (verified, page_crc32) = load_page_from_confined_disk(
+        pre_stat,
+        max_blob,
+        req,
+        cfg,
+        &policy,
+        policy_static_digest,
+        pm_key,
+    )?;
+    hydrate_verified_with_cache(
+        weights,
+        cache,
+        hydrated_cache,
+        &verified,
+        page_crc32,
+        model_compat_digest,
+        kv_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hydrate_verified_with_cache(
+    weights: &TransformerWeights,
+    cache: &mut ModelCache,
+    hydrated_cache: &MongrelHydratedCache,
+    page: &VerifiedMongrelPage,
+    page_crc32: u32,
+    model_compat_digest: String,
+    kv_mode: crate::mongrelkv_cache::HydratedKvMode,
+    pre_commit_verify: Option<&dyn Fn() -> Result<(), MongrelError>>,
+) -> Result<HydrationReport, ModelError> {
+    let hydrated_key = HydratedCacheKey {
+        model_compat_digest,
+        kv_mode,
+        page_sha256: page.page_sha256.clone(),
+        page_crc32,
+        format: page.format,
+        pos_offset: page.pos_offset,
+        captured_origin: page.captured_origin,
+        rope_base_bits: page.rope_base.map(f64::to_bits),
+        rope_dim: page.rope_dim,
+        rope_style: page.rope_style,
+    };
+    if let Some(cached) = hydrated_cache.get_or_record_miss(&hydrated_key) {
+        if cached.n_tokens != page.n_tokens {
+            hydrated_cache.remove(&hydrated_key);
+            return Err(MongrelError::Security(format!(
+                "TOCTOU cached n_tokens mismatch: {} != {}",
+                cached.n_tokens, page.n_tokens
+            ))
+            .into());
+        }
+        if let Some(check) = pre_commit_verify {
+            check()?;
+        }
+        return commit_cached_hydrated_page(weights, cache, &cached, &page.isolation_salt);
+    }
+    let staged = Arc::new(stage_hydration_tensors(weights, cache, page)?);
+    if let Some(check) = pre_commit_verify {
+        check()?;
+    }
+    let report = commit_cached_hydrated_page(weights, cache, &staged, &page.isolation_salt)?;
+    hydrated_cache.insert(hydrated_key, staged);
+    Ok(report)
+}
+
+/// Returns `true` if `hydrated_cache` currently holds a pre-staged hydrated entry matching
+/// the given model/cache geometry and verified page key without mutating telemetry counters.
+#[allow(clippy::too_many_arguments)]
+pub fn contains_hydrated_page(
+    weights: &TransformerWeights,
+    cache: &ModelCache,
+    hydrated_cache: &MongrelHydratedCache,
+    page_sha256: &str,
+    page_crc32: u32,
+    format: PageFormat,
+    pos_offset: u32,
+    captured_origin: u32,
+    rope_base: Option<f64>,
+    rope_dim: Option<u32>,
+    rope_style: Option<RopeStyle>,
+) -> Result<bool, MongrelError> {
+    let kv_mode = detect_cache_kv_mode(cache)?;
+    let key = HydratedCacheKey {
+        model_compat_digest: compute_model_compat_digest(weights, cache),
+        kv_mode,
+        page_sha256: page_sha256.to_owned(),
+        page_crc32,
+        format,
+        pos_offset,
+        captured_origin,
+        rope_base_bits: rope_base.map(f64::to_bits),
+        rope_dim,
+        rope_style,
+    };
+    Ok(hydrated_cache.contains_key(&key))
 }
 
 /// Transposes Lux head-major `[H_kv][T * D]` history slices into canonical token-major `[T, H_kv, D]`.

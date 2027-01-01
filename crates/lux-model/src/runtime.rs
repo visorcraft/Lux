@@ -9,7 +9,10 @@ use lux_verified_core::state_machine::{fixes_fixed, Fixes};
 use crate::forward::{
     forward_transformer, KvCacheMode, LogitsMode, ModelCache, TransformerWeights,
 };
-use crate::mongrelkv::{hydrate_cache, HydrationReport, MongrelError, VerifiedMongrelPage};
+use crate::mongrelkv::{
+    hydrate_cache, hydrate_cache_from_path, HydrationReport, MongrelConfig, MongrelError,
+    MongrelHydratedCache, MongrelHydratedCacheStats, MongrelRequest, VerifiedMongrelPage,
+};
 use crate::mtp_drafter::NativeMtpDrafter;
 use crate::spec_decode::{
     argmax_first_f32, verify_greedy_draft_logits, PromptLookupDrafter, SpeculativeStats,
@@ -85,6 +88,7 @@ pub struct LuxRuntime {
     weights: TransformerWeights,
     config: RuntimeConfig,
     mtp_drafter: Option<NativeMtpDrafter>,
+    mongrel_hydrated_cache: MongrelHydratedCache,
 }
 
 impl LuxRuntime {
@@ -93,7 +97,33 @@ impl LuxRuntime {
             weights,
             config,
             mtp_drafter: None,
+            mongrel_hydrated_cache: MongrelHydratedCache::new(),
         }
+    }
+
+    /// Returns a handle to this runtime's bounded hydrated MongrelKV tensor cache.
+    pub fn mongrel_hydrated_cache(&self) -> &MongrelHydratedCache {
+        &self.mongrel_hydrated_cache
+    }
+
+    /// Returns live hit/miss/eviction telemetry for this runtime's hydrated MongrelKV cache.
+    pub fn mongrel_hydrated_cache_stats(&self) -> MongrelHydratedCacheStats {
+        self.mongrel_hydrated_cache.stats()
+    }
+
+    /// Clears all entries in this runtime's hydrated MongrelKV cache.
+    pub fn invalidate_mongrel_hydrated_cache(&self) {
+        self.mongrel_hydrated_cache.clear();
+    }
+
+    /// TOCTOU-safe stat-verified hydrated-first MongrelKV page loader and atomic hydrator.
+    pub fn hydrate_mongrelkv_from_path(
+        &self,
+        cache: &mut ModelCache,
+        req: &MongrelRequest,
+        cfg: &MongrelConfig,
+    ) -> Result<HydrationReport, ModelError> {
+        hydrate_cache_from_path(&self.weights, cache, &self.mongrel_hydrated_cache, req, cfg)
     }
 
     pub fn with_mtp_drafter(mut self, drafter: NativeMtpDrafter) -> Self {
@@ -197,6 +227,166 @@ impl LuxRuntime {
         page: &VerifiedMongrelPage,
     ) -> Result<(GenerationResult, HydrationReport), ModelError> {
         self.generate_greedy_with_prefilled_and_mongrel_kv(&[], query_prompt, max_new_tokens, page)
+    }
+
+    /// Loads, stat-verifies (hydrated-first), and hydrates a confined MongrelKV page from disk
+    /// at `pos_offset == 0`, then runs deterministic greedy decoding over `query_prompt`.
+    pub fn generate_greedy_with_mongrel_kv_from_path(
+        &self,
+        query_prompt: &[u32],
+        max_new_tokens: usize,
+        req: &MongrelRequest,
+        cfg: &MongrelConfig,
+    ) -> Result<(GenerationResult, HydrationReport), ModelError> {
+        self.generate_greedy_with_prefilled_and_mongrel_kv_from_path(
+            &[],
+            query_prompt,
+            max_new_tokens,
+            req,
+            cfg,
+        )
+    }
+
+    /// Optionally prefills `prefix_prompt` at `[0..pos_offset)`, loads and hydrates a confined
+    /// MongrelKV page via the TOCTOU-safe stat-verified hydrated-first fast path, prefills
+    /// `query_prompt`, and runs deterministic single-token greedy decoding.
+    pub fn generate_greedy_with_prefilled_and_mongrel_kv_from_path(
+        &self,
+        prefix_prompt: &[u32],
+        query_prompt: &[u32],
+        max_new_tokens: usize,
+        req: &MongrelRequest,
+        cfg: &MongrelConfig,
+    ) -> Result<(GenerationResult, HydrationReport), ModelError> {
+        if query_prompt.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "query_prompt must be non-empty".into(),
+            ));
+        }
+        if prefix_prompt.len() != req.pos_offset as usize {
+            return Err(MongrelError::Validation(format!(
+                "prefix_prompt length ({}) != request pos_offset ({})",
+                prefix_prompt.len(),
+                req.pos_offset
+            ))
+            .into());
+        }
+
+        let mut cache = self.new_cache(0, false)?;
+        let mut prefill_chunks = 0usize;
+        if !prefix_prompt.is_empty() {
+            let (_, _, pre_chunks) = self.prefill_from_offset(prefix_prompt, 0, &mut cache)?;
+            prefill_chunks += pre_chunks;
+        }
+        let report = self.hydrate_mongrelkv_from_path(&mut cache, req, cfg)?;
+        let page_end = (report.pos_offset as usize)
+            .checked_add(report.n_tokens as usize)
+            .ok_or_else(|| MongrelError::Validation("pos_offset + n_tokens overflow".into()))?;
+        let total_needed = page_end
+            .checked_add(query_prompt.len())
+            .and_then(|v| v.checked_add(max_new_tokens))
+            .ok_or_else(|| MongrelError::Validation("context length overflow".into()))?;
+        if total_needed > self.weights.profile.max_position_embeddings {
+            return Err(MongrelError::Geometry(format!(
+                "total tokens ({total_needed}) exceed max_position_embeddings ({})",
+                self.weights.profile.max_position_embeddings
+            ))
+            .into());
+        }
+        if self
+            .weights
+            .profile
+            .layer_types
+            .contains(&crate::profile::LayerKind::SlidingAttention)
+            && total_needed > self.weights.profile.sliding_window
+        {
+            return Err(MongrelError::Geometry(format!(
+                "total tokens ({total_needed}) exceed SWA sliding_window ({})",
+                self.weights.profile.sliding_window
+            ))
+            .into());
+        }
+
+        self.finish_greedy_after_hydration(
+            &mut cache,
+            page_end,
+            prefill_chunks,
+            query_prompt,
+            max_new_tokens,
+            report,
+        )
+    }
+
+    fn finish_greedy_after_hydration(
+        &self,
+        cache: &mut ModelCache,
+        page_end: usize,
+        mut prefill_chunks: usize,
+        query_prompt: &[u32],
+        max_new_tokens: usize,
+        report: HydrationReport,
+    ) -> Result<(GenerationResult, HydrationReport), ModelError> {
+        let (last_logits, _last_hidden, q_chunks) =
+            self.prefill_from_offset(query_prompt, page_end as u64, cache)?;
+        prefill_chunks += q_chunks;
+        let mut forward_passes = prefill_chunks;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        if max_new_tokens == 0 {
+            return Ok((
+                GenerationResult {
+                    prompt_len: query_prompt.len(),
+                    generated_tokens: generated,
+                    full_sequence: query_prompt.to_vec(),
+                    forward_passes,
+                    prefill_chunks,
+                    spec_stats: None,
+                },
+                report,
+            ));
+        }
+
+        let mut cur_pos = (page_end + query_prompt.len()) as u64;
+        let mut next_tok = argmax_first_f32(&last_logits);
+        while generated.len() < max_new_tokens {
+            generated.push(next_tok);
+            if self.config.eos_token_id == Some(next_tok) || generated.len() >= max_new_tokens {
+                break;
+            }
+            let out = forward_transformer(
+                &self.weights,
+                cache,
+                &[next_tok],
+                &[cur_pos],
+                LogitsMode::LastOnly,
+                false,
+                false,
+                false,
+            )?;
+            forward_passes += 1;
+            cur_pos += 1;
+            let row = out
+                .logits
+                .as_deref()
+                .ok_or(ModelError::ShapeMismatch("missing decode logits"))?;
+            next_tok = argmax_first_f32(row);
+        }
+
+        let mut full_sequence = Vec::with_capacity(query_prompt.len() + generated.len());
+        full_sequence.extend_from_slice(query_prompt);
+        full_sequence.extend_from_slice(&generated);
+
+        Ok((
+            GenerationResult {
+                prompt_len: query_prompt.len(),
+                generated_tokens: generated,
+                full_sequence,
+                forward_passes,
+                prefill_chunks,
+                spec_stats: None,
+            },
+            report,
+        ))
     }
 
     /// Optionally prefills `prefix_prompt` at `[0..pos_offset)`, hydrates a verified MongrelKV

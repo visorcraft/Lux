@@ -2400,3 +2400,801 @@ fn mkkv_v120_fwht_hydration_and_generic_mla_fail_closed() {
         ));
     }
 }
+
+#[test]
+fn stat_verified_hydrated_first_fast_path_zero_reread_and_invalidation() {
+    use lux_model::mongrelkv::{
+        contains_hydrated_page, extract_mhsp_page, extract_mkkv_page, hydrate_cache_from_path,
+        MongrelHydratedCache, DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+    };
+
+    assert_eq!(DEFAULT_PATH_META_CACHE_MAX_ENTRIES, 1024);
+
+    let weights = TransformerWeights::synthetic_sparse_global_swa(
+        256,
+        6,
+        64,
+        128,
+        2,
+        2,
+        32,
+        &[2, 5],
+        512,
+        9101,
+    );
+    let rt = LuxRuntime::new(weights.clone(), photon_cfg());
+    let doc = [7u32, 13, 19, 29];
+    let doc_alt = [11u32, 17, 23, 31, 37];
+    let query = [3u32, 5, 8];
+
+    let mut cap_cache = rt.new_cache(0, true).unwrap();
+    rt.prefill(&doc, &mut cap_cache).unwrap();
+    let page_bytes = extract_mkkv_page(
+        &weights,
+        &cap_cache,
+        MongrelKvScope::GenericGlobal,
+        KvQuantKind::Bf16,
+        false,
+    )
+    .unwrap();
+    let page_sha = sha256_hex(&page_bytes);
+    let page_crc = crc32_ieee(&page_bytes);
+
+    let mut cap_alt = rt.new_cache(0, true).unwrap();
+    rt.prefill(&doc_alt, &mut cap_alt).unwrap();
+    let page_alt_bytes = extract_mkkv_page(
+        &weights,
+        &cap_alt,
+        MongrelKvScope::GenericGlobal,
+        KvQuantKind::Bf16,
+        false,
+    )
+    .unwrap();
+
+    let dir = ScratchDir::new("stat_fast_path");
+    let page_path = dir.path().join("warm_page.mkkv");
+    let raw_bytes = b"lux-stat-verified-raw-doc-v1".to_vec();
+    let hmac_key = vec![0x5Au8; 32];
+    let mut manifest = MemoryPageManifest {
+        content_hash: sha256_hex(&raw_bytes),
+        checksum: compute_combined_page_checksum(&raw_bytes, Some(&page_bytes)),
+        valid_from_ts: 1_000,
+        valid_to_ts: 2_000,
+        ..MemoryPageManifest::default()
+    };
+    manifest.sign_hmac(&hmac_key).unwrap();
+    fs::write(&page_path, &page_bytes).unwrap();
+    fs::write(dir.path().join("warm_page.raw"), &raw_bytes).unwrap();
+    fs::write(
+        dir.path().join("warm_page.manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    cfg.policy.require_manifest = true;
+    cfg.policy.require_checksum = true;
+    cfg.policy.manifest_hmac_key = Some(hmac_key.clone());
+    cfg.policy.current_unix_ts = Some(1_500);
+    assert!(!cfg.strict_disk_reverify);
+
+    let req_good = MongrelRequest {
+        page_path: page_path.clone(),
+        pos_offset: 0,
+        expected_crc32: Some(page_crc),
+        expected_sha256: Some(page_sha.clone()),
+        tenant_id: Some("tenant-a".into()),
+        ..MongrelRequest::default()
+    };
+
+    // 1. Cold load + hydrate populates path_meta, digest_cache, and hydrated_cache.
+    let (gen1, rep1) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 4, &req_good, &cfg)
+        .expect("cold stat-verified hydrated-first run");
+    let c1 = cfg.cache_stats();
+    let h1 = rt.mongrel_hydrated_cache_stats();
+    assert_eq!(c1.disk_reads, 1);
+    assert_eq!(c1.path_meta_entries, 1);
+    assert_eq!(c1.stat_path_hits, 0);
+    assert_eq!(h1.hydrated_misses, 1);
+    assert_eq!(h1.hydrated_hits, 0);
+    assert_eq!(h1.hydrated_entries, 1);
+
+    let probe_cache = rt.new_cache(0, false).unwrap();
+    assert!(contains_hydrated_page(
+        &weights,
+        &probe_cache,
+        rt.mongrel_hydrated_cache(),
+        &page_sha,
+        page_crc,
+        PageFormat::Mkkv,
+        0,
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap());
+
+    // 2. Evict ALL decoded wire pages from host digest_cache to prove hydrated-first hits
+    //    hydrated_cache directly with ZERO disk reads and ZERO re-decodes!
+    cfg.invalidate_digest_cache();
+    assert_eq!(cfg.cache_stats().digest_entries, 0);
+
+    let (gen2, rep2) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 4, &req_good, &cfg)
+        .expect("warm stat-verified hydrated-first hit");
+    let c2 = cfg.cache_stats();
+    let h2 = rt.mongrel_hydrated_cache_stats();
+    assert_eq!(
+        c2.disk_reads, 1,
+        "warm hydrated hit must perform zero disk reads"
+    );
+    assert_eq!(c2.stat_path_hits, 1);
+    assert_eq!(h2.hydrated_hits, 1);
+    assert_eq!(h2.hydrated_misses, 1);
+    assert_eq!(gen1.generated_tokens, gen2.generated_tokens);
+    assert_eq!(rep1, rep2);
+
+    // 3. Fail-closed caller digest-pin mismatches, HMAC key changes, manifest expiry,
+    //    system_prompt / base_fingerprint mismatches, and tenant-salt isolation on warm hits.
+    let wrong_sha = format!(
+        "{}{}",
+        if page_sha.starts_with('0') { "1" } else { "0" },
+        &page_sha[1..]
+    );
+    let req_bad_sha = MongrelRequest {
+        expected_sha256: Some(wrong_sha),
+        ..req_good.clone()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_bad_sha, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    let req_bad_crc = MongrelRequest {
+        expected_crc32: Some(page_crc ^ 1),
+        ..req_good.clone()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_bad_crc, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    let mut expired_cfg = cfg.clone();
+    expired_cfg.policy.current_unix_ts = Some(2_500);
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &expired_cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    assert_eq!(
+        cfg.cache_stats().disk_reads,
+        1,
+        "pin mismatch and temporal expiry on warm hit must fail closed with zero disk reads"
+    );
+
+    // Wrong HMAC key must fail closed (misses path_meta due to policy_static_digest and rejects).
+    let mut bad_hmac_cfg = cfg.clone();
+    bad_hmac_cfg.policy.manifest_hmac_key = Some(vec![0x99u8; 32]);
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &bad_hmac_cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+
+    // Base fingerprint + expected_is_oscar_rv_folded + system_prompt provenance on warm cache hit.
+    let prov_dir = ScratchDir::new("stat_provenance");
+    let prov_page = prov_dir.path().join("prov.mkkv");
+    let sys_prompt = "You are a concise assistant.";
+    let sys_sha = sha256_hex(sys_prompt.as_bytes());
+    let vo_sha = sha256_hex(b"vo-basis-v2");
+    let wrong_vo_sha = sha256_hex(b"wrong-vo-basis");
+    let mut prov_manifest = MemoryPageManifest {
+        content_hash: sha256_hex(&raw_bytes),
+        checksum: compute_combined_page_checksum(&raw_bytes, Some(&page_bytes)),
+        valid_from_ts: 1_000,
+        valid_to_ts: 2_000,
+        system_prompt_sha256: Some(sys_sha.clone()),
+        base_fingerprint: Some(BaseFingerprint {
+            schema: Some(BASE_FINGERPRINT_SCHEMA_V2.to_string()),
+            vo_basis_sha256: Some(vo_sha.clone()),
+            is_oscar_rv_folded: Some(true),
+            ..BaseFingerprint::default()
+        }),
+        ..MemoryPageManifest::default()
+    };
+    prov_manifest.sign_hmac(&hmac_key).unwrap();
+    fs::write(&prov_page, &page_bytes).unwrap();
+    fs::write(prov_dir.path().join("prov.raw"), &raw_bytes).unwrap();
+    fs::write(
+        prov_dir.path().join("prov.manifest.json"),
+        serde_json::to_vec(&prov_manifest).unwrap(),
+    )
+    .unwrap();
+    let mut prov_cfg = MongrelConfig {
+        allowed_dirs: vec![prov_dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    prov_cfg.policy.require_manifest = true;
+    prov_cfg.policy.require_checksum = true;
+    prov_cfg.policy.manifest_hmac_key = Some(hmac_key.clone());
+    prov_cfg.policy.current_unix_ts = Some(1_500);
+    prov_cfg.policy.expected_is_oscar_rv_folded = Some(true);
+    let prov_req_ok = MongrelRequest {
+        page_path: prov_page.clone(),
+        system_prompt: Some(sys_prompt.into()),
+        base_fingerprint: Some(vo_sha),
+        tenant_id: Some("tenant-x".into()),
+        ..MongrelRequest::default()
+    };
+    let (_, prov_rep_1) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &prov_req_ok, &prov_cfg)
+        .unwrap();
+    prov_cfg.invalidate_digest_cache();
+    let (_, prov_rep_2) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &prov_req_ok, &prov_cfg)
+        .unwrap();
+    assert_eq!(prov_rep_1.isolation_salt, prov_rep_2.isolation_salt);
+    assert_eq!(prov_cfg.cache_stats().disk_reads, 1);
+
+    // Mismatched request base_fingerprint with expected_is_oscar_rv_folded set must fail closed
+    // on the warm stat-verified hit without reading disk!
+    let prov_req_bad_bfp = MongrelRequest {
+        base_fingerprint: Some(wrong_vo_sha),
+        ..prov_req_ok.clone()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &prov_req_bad_bfp, &prov_cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    let prov_req_bad_sys = MongrelRequest {
+        system_prompt: Some("Different system prompt.".into()),
+        ..prov_req_ok.clone()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &prov_req_bad_sys, &prov_cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    assert_eq!(
+        prov_cfg.cache_stats().disk_reads,
+        1,
+        "warm provenance pin rejections must fail closed before reading disk"
+    );
+
+    // 4. load_page() itself also uses the stat-verified path-metadata fast path.
+    let lp_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        policy: cfg.policy.clone(),
+        ..MongrelConfig::default()
+    };
+    let lp1 = load_page(&req_good, &lp_cfg).unwrap();
+    let lp2 = load_page(&req_good, &lp_cfg).unwrap();
+    assert_eq!(lp1.page_sha256, lp2.page_sha256);
+    assert_eq!(lp_cfg.cache_stats().disk_reads, 1);
+    assert_eq!(lp_cfg.cache_stats().stat_path_hits, 1);
+    assert_eq!(lp_cfg.cache_stats().digest_hits, 1);
+
+    // 5. strict_disk_reverify=true bypasses path_meta and forces full disk re-read on every hit.
+    let strict_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        policy: cfg.policy.clone(),
+        strict_disk_reverify: true,
+        ..MongrelConfig::default()
+    };
+    let _ = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &strict_cfg)
+        .unwrap();
+    let _ = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &strict_cfg)
+        .unwrap();
+    let strict_stats = strict_cfg.cache_stats();
+    assert_eq!(strict_stats.disk_reads, 2);
+    assert_eq!(strict_stats.stat_path_hits, 0);
+    assert_eq!(strict_stats.path_meta_entries, 0);
+
+    // 6. Per-tenant invalidation evicts only target tenant while keeping sibling tenant warm,
+    //    and distinct tenants produce distinct isolation salts.
+    let req_tenant_b = MongrelRequest {
+        tenant_id: Some("tenant-b".into()),
+        ..req_good.clone()
+    };
+    let (_, rep_tenant_b) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_tenant_b, &cfg)
+        .unwrap();
+    assert_ne!(
+        rep1.isolation_salt, rep_tenant_b.isolation_salt,
+        "distinct tenants must derive distinct isolation salts"
+    );
+    let reads_after_b = cfg.cache_stats().disk_reads;
+    assert_eq!(reads_after_b, 3);
+    cfg.invalidate_path_meta_for_tenant("tenant-b");
+    let _ = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &cfg)
+        .unwrap();
+    assert_eq!(
+        cfg.cache_stats().disk_reads,
+        reads_after_b,
+        "invalidating tenant-b must keep tenant-a stat-verified path warm"
+    );
+
+    // 7. Same-size in-place overwrite + mtime restore (same dev/ino/size/mtime, only ctime changes)
+    //    MUST detect tampered bytes fail-closed!
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let meta_before = fs::metadata(&page_path).unwrap();
+        let orig_mtime = meta_before.modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let mut tampered = page_bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&page_path)
+                .unwrap();
+            f.write_all(&tampered).unwrap();
+            f.sync_all().unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+                .unwrap();
+        }
+
+        let meta_after = fs::metadata(&page_path).unwrap();
+        assert_eq!(meta_before.dev(), meta_after.dev());
+        assert_eq!(meta_before.ino(), meta_after.ino());
+        assert_eq!(meta_before.size(), meta_after.size());
+        assert_eq!(meta_before.mtime(), meta_after.mtime());
+        assert_eq!(meta_before.mtime_nsec(), meta_after.mtime_nsec());
+        assert!(
+            meta_before.ctime() != meta_after.ctime()
+                || meta_before.ctime_nsec() != meta_after.ctime_nsec(),
+            "ctime must advance after in-place overwrite + mtime restore"
+        );
+
+        let reads_before = cfg.cache_stats().disk_reads;
+        let stale_before = cfg.cache_stats().stat_path_stale_evictions;
+        let res = rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &cfg);
+        assert!(
+            matches!(res, Err(ModelError::MongrelKv(MongrelError::Security(_)))),
+            "same-size overwrite with restored mtime must fail closed via ctime check, got {res:?}"
+        );
+        assert!(cfg.cache_stats().stat_path_stale_evictions > stale_before);
+        assert!(cfg.cache_stats().disk_reads > reads_before);
+
+        // Restore original bytes & re-warm.
+        fs::write(&page_path, &page_bytes).unwrap();
+        let _ = rt
+            .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &cfg)
+            .unwrap();
+    }
+
+    // 8. Atomic file replacement (rename -> inode + size change) invalidates cache & loads new page.
+    let mut alt_manifest = MemoryPageManifest {
+        content_hash: sha256_hex(&raw_bytes),
+        checksum: compute_combined_page_checksum(&raw_bytes, Some(&page_alt_bytes)),
+        valid_from_ts: 1_000,
+        valid_to_ts: 2_000,
+        ..MemoryPageManifest::default()
+    };
+    alt_manifest.sign_hmac(&hmac_key).unwrap();
+    let tmp_alt = dir.path().join("warm_page.mkkv.tmp");
+    fs::write(&tmp_alt, &page_alt_bytes).unwrap();
+    fs::rename(&tmp_alt, &page_path).unwrap();
+    fs::write(
+        dir.path().join("warm_page.manifest.json"),
+        serde_json::to_vec(&alt_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let reads_before_swap = cfg.cache_stats().disk_reads;
+    let stale_before_swap = cfg.cache_stats().stat_path_stale_evictions;
+    // Old pin must now fail closed.
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_good, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    assert!(cfg.cache_stats().stat_path_stale_evictions > stale_before_swap);
+    assert!(cfg.cache_stats().disk_reads > reads_before_swap);
+
+    // Loading with the new pin succeeds and reflects the replaced 5-token page.
+    let req_alt = MongrelRequest {
+        page_path: page_path.clone(),
+        expected_crc32: Some(crc32_ieee(&page_alt_bytes)),
+        expected_sha256: Some(sha256_hex(&page_alt_bytes)),
+        tenant_id: Some("tenant-a".into()),
+        ..MongrelRequest::default()
+    };
+    let (_gen_alt, rep_alt) = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_alt, &cfg)
+        .unwrap();
+    assert_eq!(rep_alt.n_tokens, doc_alt.len() as u32);
+
+    // 9. Sidecar modification alone invalidates cached stat identity fail-closed.
+    let reads_before_sidecar = cfg.cache_stats().disk_reads;
+    let stale_before_sidecar = cfg.cache_stats().stat_path_stale_evictions;
+    fs::write(dir.path().join("warm_page.raw"), b"tampered-raw-sidecar").unwrap();
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_alt, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    assert!(cfg.cache_stats().stat_path_stale_evictions > stale_before_sidecar);
+    assert!(cfg.cache_stats().disk_reads > reads_before_sidecar);
+
+    // 10. Path invalidation clears matching entries across relative and absolute path aliases.
+    fs::write(dir.path().join("warm_page.raw"), &raw_bytes).unwrap();
+    let req_alt_rel = MongrelRequest {
+        page_path: PathBuf::from("warm_page.mkkv"),
+        ..req_alt.clone()
+    };
+    let _ = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_alt_rel, &cfg)
+        .unwrap();
+    assert!(cfg.cache_stats().path_meta_entries >= 1);
+    // Invalidate using the absolute path while the entry was loaded via relative path,
+    // and vice versa (loaded via absolute path, invalidated via relative path from any CWD).
+    cfg.invalidate_path_meta_for_path(&page_path);
+    assert_eq!(cfg.cache_stats().path_meta_entries, 0);
+    let _ = rt
+        .generate_greedy_with_mongrel_kv_from_path(&query, 2, &req_alt, &cfg)
+        .unwrap();
+    assert!(cfg.cache_stats().path_meta_entries >= 1);
+    cfg.invalidate_path_meta_for_path(Path::new("warm_page.mkkv"));
+    assert_eq!(cfg.cache_stats().path_meta_entries, 0);
+
+    // 10b. Live ModelCache layer-map membership is bound into the hydrated cache key so a
+    //      hand-mutated subset cache can never poison or silently under-hydrate a full cache.
+    let subset_cache_store = MongrelHydratedCache::new();
+    let subset_path = dir.path().join("subset_layer_map.mkkv");
+    fs::write(&subset_path, &page_bytes).unwrap();
+    let subset_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    let subset_req = MongrelRequest {
+        page_path: subset_path,
+        ..MongrelRequest::default()
+    };
+    let mut partial_cache = rt.new_cache(0, false).unwrap();
+    partial_cache.full_attn.remove(&5);
+    let partial_rep = hydrate_cache_from_path(
+        &weights,
+        &mut partial_cache,
+        &subset_cache_store,
+        &subset_req,
+        &subset_cfg,
+    )
+    .unwrap();
+    assert_eq!(partial_rep.attn_layers, vec![2]);
+
+    let mut full_cache = rt.new_cache(0, false).unwrap();
+    let full_rep = hydrate_cache_from_path(
+        &weights,
+        &mut full_cache,
+        &subset_cache_store,
+        &subset_req,
+        &subset_cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        full_rep.attn_layers,
+        vec![2, 5],
+        "full cache must never alias hydrated entry staged for a subset ModelCache"
+    );
+    let FullAttnLayerCache::PhotonSemigroup(ps5) = &full_cache.full_attn[&5] else {
+        unreachable!();
+    };
+    assert_eq!(ps5.total_tokens(), doc.len());
+
+    // 11. Ragged cache mode + RoPE pos_offset > 0 AND MHSP hybrid hydrated-first fast paths.
+    let rt_ragged = LuxRuntime::new(weights.clone(), ragged_cfg(BackingFormat::F32, 32));
+    let plain_path = dir.path().join("plain_rebased.mkkv");
+    fs::write(&plain_path, &page_bytes).unwrap();
+    let plain_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    let sys = [1u32, 2, 3];
+    let req_rebased = MongrelRequest {
+        page_path: plain_path,
+        pos_offset: sys.len() as u32,
+        captured_origin: Some(0),
+        ..MongrelRequest::default()
+    };
+    let (rg1, _) = rt_ragged
+        .generate_greedy_with_prefilled_and_mongrel_kv_from_path(
+            &sys,
+            &query,
+            3,
+            &req_rebased,
+            &plain_cfg,
+        )
+        .unwrap();
+    plain_cfg.invalidate_digest_cache();
+    let (rg2, _) = rt_ragged
+        .generate_greedy_with_prefilled_and_mongrel_kv_from_path(
+            &sys,
+            &query,
+            3,
+            &req_rebased,
+            &plain_cfg,
+        )
+        .unwrap();
+    assert_eq!(rg1.generated_tokens, rg2.generated_tokens);
+    assert_eq!(plain_cfg.cache_stats().disk_reads, 1);
+    assert_eq!(plain_cfg.cache_stats().stat_path_hits, 1);
+    assert_eq!(rt_ragged.mongrel_hydrated_cache_stats().hydrated_hits, 1);
+
+    // MHSP hybrid (Qwen35Hybrid DeltaNet + Attention) hydrated-first fast path.
+    let hybrid_w = TransformerWeights::synthetic_qwen35_hybrid(256, 4, 64, 128, 2, 2, 32, 32, 9202);
+    let rt_hyb = LuxRuntime::new(hybrid_w.clone(), photon_cfg());
+    let mut hyb_cap = rt_hyb.new_cache(0, true).unwrap();
+    rt_hyb.prefill(&doc, &mut hyb_cap).unwrap();
+    let mhsp_bytes =
+        extract_mhsp_page(&hybrid_w, &hyb_cap, &doc, false, HybridRecurrentQuant::Fp32).unwrap();
+    let mhsp_path = dir.path().join("hybrid.mhsp");
+    fs::write(&mhsp_path, &mhsp_bytes).unwrap();
+    let hyb_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    let hyb_req = MongrelRequest {
+        page_path: mhsp_path,
+        ..MongrelRequest::default()
+    };
+    let hyb_cache_store = MongrelHydratedCache::new();
+    let mut c_hyb_1 = rt_hyb.new_cache(0, false).unwrap();
+    let r_hyb_1 = hydrate_cache_from_path(
+        &hybrid_w,
+        &mut c_hyb_1,
+        &hyb_cache_store,
+        &hyb_req,
+        &hyb_cfg,
+    )
+    .unwrap();
+    hyb_cfg.invalidate_digest_cache();
+    let mut c_hyb_2 = rt_hyb.new_cache(0, false).unwrap();
+    let r_hyb_2 = hydrate_cache_from_path(
+        &hybrid_w,
+        &mut c_hyb_2,
+        &hyb_cache_store,
+        &hyb_req,
+        &hyb_cfg,
+    )
+    .unwrap();
+    assert_eq!(r_hyb_1, r_hyb_2);
+    assert_eq!(hyb_cfg.cache_stats().disk_reads, 1);
+    assert_eq!(hyb_cfg.cache_stats().stat_path_hits, 1);
+    assert_eq!(hyb_cache_store.stats().hydrated_hits, 1);
+
+    // 12. Bounded LRU entry and byte eviction on MongrelHydratedCache.
+    let tiny_hyb_cache = MongrelHydratedCache::with_limits(1, 64 * 1024 * 1024);
+    let p_ev1 = dir.path().join("ev1.mkkv");
+    let p_ev2 = dir.path().join("ev2.mkkv");
+    fs::write(&p_ev1, &page_bytes).unwrap();
+    fs::write(&p_ev2, &page_alt_bytes).unwrap();
+    let ev_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+    let mut c_ev1 = rt.new_cache(0, false).unwrap();
+    hydrate_cache_from_path(
+        &weights,
+        &mut c_ev1,
+        &tiny_hyb_cache,
+        &MongrelRequest {
+            page_path: p_ev1,
+            ..MongrelRequest::default()
+        },
+        &ev_cfg,
+    )
+    .unwrap();
+    let mut c_ev2 = rt.new_cache(0, false).unwrap();
+    hydrate_cache_from_path(
+        &weights,
+        &mut c_ev2,
+        &tiny_hyb_cache,
+        &MongrelRequest {
+            page_path: p_ev2,
+            ..MongrelRequest::default()
+        },
+        &ev_cfg,
+    )
+    .unwrap();
+    let ev_stats = tiny_hyb_cache.stats();
+    assert_eq!(ev_stats.hydrated_entries, 1);
+    assert_eq!(ev_stats.hydrated_evictions, 1);
+    assert!(ev_stats.hydrated_bytes > 0);
+}
+
+#[test]
+fn stat_verified_fast_path_rejects_unsafe_files_fail_closed() {
+    use lux_model::mongrelkv::extract_mkkv_page;
+
+    let weights = TransformerWeights::synthetic_sparse_global_swa(
+        256,
+        6,
+        64,
+        128,
+        2,
+        2,
+        32,
+        &[2, 5],
+        512,
+        9303,
+    );
+    let rt = LuxRuntime::new(weights.clone(), photon_cfg());
+    let doc = [7u32, 13, 19];
+    let query = [3u32, 5];
+    let mut cap_cache = rt.new_cache(0, true).unwrap();
+    rt.prefill(&doc, &mut cap_cache).unwrap();
+    let page_bytes = extract_mkkv_page(
+        &weights,
+        &cap_cache,
+        MongrelKvScope::GenericGlobal,
+        KvQuantKind::Bf16,
+        false,
+    )
+    .unwrap();
+
+    let allowed = ScratchDir::new("stat_unsafe_allowed");
+    let outside = ScratchDir::new("stat_unsafe_outside");
+    let real_page = allowed.path().join("real.mkkv");
+    let outside_page = outside.path().join("outside.mkkv");
+    fs::write(&real_page, &page_bytes).unwrap();
+    fs::write(&outside_page, &page_bytes).unwrap();
+
+    let cfg = MongrelConfig {
+        allowed_dirs: vec![allowed.path().to_path_buf()],
+        ..MongrelConfig::default()
+    };
+
+    // 1. Escaping relative path (`..`) and absolute path outside allowed_dirs fail closed.
+    let escape_req = MongrelRequest {
+        page_path: PathBuf::from("../outside.mkkv"),
+        ..MongrelRequest::default()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &escape_req, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+    let outside_req = MongrelRequest {
+        page_path: outside_page.clone(),
+        ..MongrelRequest::default()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &outside_req, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+
+    // 2. Directory passed as page_path must fail closed (not S_ISREG).
+    let sub_dir = allowed.path().join("subdir_not_file");
+    fs::create_dir(&sub_dir).unwrap();
+    let dir_req = MongrelRequest {
+        page_path: sub_dir.clone(),
+        ..MongrelRequest::default()
+    };
+    assert!(matches!(
+        rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &dir_req, &cfg),
+        Err(ModelError::MongrelKv(MongrelError::Security(_)))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 3. Leaf symlink (inside and outside targets) + dangling symlink fail closed.
+        let sym_in = allowed.path().join("sym_in.mkkv");
+        symlink(&real_page, &sym_in).unwrap();
+        let sym_out = allowed.path().join("sym_out.mkkv");
+        symlink(&outside_page, &sym_out).unwrap();
+        let sym_dangling = allowed.path().join("sym_dangling.mkkv");
+        symlink(allowed.path().join("nonexistent.mkkv"), &sym_dangling).unwrap();
+        for p in [&sym_in, &sym_out, &sym_dangling] {
+            let req = MongrelRequest {
+                page_path: p.clone(),
+                ..MongrelRequest::default()
+            };
+            assert!(
+                matches!(
+                    rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &req, &cfg),
+                    Err(ModelError::MongrelKv(MongrelError::Security(_)))
+                ),
+                "symlink leaf {} must fail closed",
+                p.display()
+            );
+        }
+
+        // 4. Intermediate directory symlink fails closed.
+        let real_sub = allowed.path().join("real_sub");
+        fs::create_dir(&real_sub).unwrap();
+        fs::write(real_sub.join("inner.mkkv"), &page_bytes).unwrap();
+        let sym_dir = allowed.path().join("sym_sub");
+        symlink(&real_sub, &sym_dir).unwrap();
+        let sym_dir_req = MongrelRequest {
+            page_path: sym_dir.join("inner.mkkv"),
+            ..MongrelRequest::default()
+        };
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &sym_dir_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+
+        // 5. Symlinked sidecar (.raw or .manifest.json) fails closed even if page is a regular file.
+        let page_with_sym_raw = allowed.path().join("with_sym_raw.mkkv");
+        fs::write(&page_with_sym_raw, &page_bytes).unwrap();
+        symlink(&outside_page, allowed.path().join("with_sym_raw.raw")).unwrap();
+        let sym_raw_req = MongrelRequest {
+            page_path: page_with_sym_raw,
+            ..MongrelRequest::default()
+        };
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &sym_raw_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+
+        let page_with_sym_man = allowed.path().join("with_sym_man.mkkv");
+        fs::write(&page_with_sym_man, &page_bytes).unwrap();
+        symlink(
+            &outside_page,
+            allowed.path().join("with_sym_man.manifest.json"),
+        )
+        .unwrap();
+        let sym_man_req = MongrelRequest {
+            page_path: page_with_sym_man,
+            ..MongrelRequest::default()
+        };
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &sym_man_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+
+        // 6. Replacing a previously warm cached regular file with a symlink MUST fail closed
+        //    on the next call (never serve cached hydrated state!).
+        let swap_target = allowed.path().join("swap_to_sym.mkkv");
+        fs::write(&swap_target, &page_bytes).unwrap();
+        let swap_req = MongrelRequest {
+            page_path: swap_target.clone(),
+            ..MongrelRequest::default()
+        };
+        let _ = rt
+            .generate_greedy_with_mongrel_kv_from_path(&query, 2, &swap_req, &cfg)
+            .unwrap();
+        fs::remove_file(&swap_target).unwrap();
+        symlink(&real_page, &swap_target).unwrap();
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &swap_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+
+        // 7. FIFO (named pipe) must fail closed immediately without blocking (O_NONBLOCK + S_ISREG).
+        let fifo_path = allowed.path().join("named_pipe.mkkv");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_req = MongrelRequest {
+            page_path: fifo_path,
+            ..MongrelRequest::default()
+        };
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &fifo_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+
+        // 8. Unix domain socket must fail closed (not S_ISREG).
+        let sock_path = allowed.path().join("sock_not_file.mkkv");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let sock_req = MongrelRequest {
+            page_path: sock_path,
+            ..MongrelRequest::default()
+        };
+        assert!(matches!(
+            rt.generate_greedy_with_mongrel_kv_from_path(&query, 2, &sock_req, &cfg),
+            Err(ModelError::MongrelKv(MongrelError::Security(_)))
+        ));
+    }
+}

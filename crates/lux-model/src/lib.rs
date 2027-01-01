@@ -19,6 +19,7 @@ pub mod deltanet;
 pub mod forward;
 pub mod gguf_codec;
 pub mod mongrelkv;
+mod mongrelkv_cache;
 pub mod mtp_drafter;
 pub mod profile;
 pub mod runtime;
